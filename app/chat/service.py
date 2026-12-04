@@ -813,6 +813,14 @@ def groups_for(user: ChatUser) -> list[dict]:
               # a private chat I deleted stays away until someone writes again
               and not (g.get("type") == "direct" and int(members[g["_id"]].get("clearedSeq") or 0) > 0
                        and int(g.get("lastSeq") or 0) <= int(members[g["_id"]].get("clearedSeq") or 0))]
+    if user.is_staff:
+        # A teacher added as a student (their role was read wrong before): a teacher in every group.
+        wrong = [m["_id"] for m in members.values() if m.get("role") == "student"]
+        if wrong:
+            db().members.update_many({"_id": {"$in": wrong}}, {"$set": {"role": "teacher"}})
+            for m in members.values():
+                if m["_id"] in wrong:
+                    m["role"] = "teacher"
     for g in groups:                               # groups made before group admins existed
         m = members[g["_id"]]
         if g.get("type") != "direct" and m.get("role") != "admin" and _should_be_admin(user, g, m):
@@ -1761,9 +1769,9 @@ def reactions_since(user: ChatUser, group_id: str, since: int) -> dict:
         item = {"seq": d["seq"], "reactions": [] if d.get("deletedAt") else reactions_out(d)}
         if d.get("poll"):                          # votes ride along with reactions
             item["poll"] = None if d.get("deletedAt") else poll_out(d)
-        if "doubt" in d or "kudos" in d:           # so do doubt marks and kudos
-            item["doubt"] = None if d.get("deletedAt") else doubt_out(d)
-            item["kudos"] = None if d.get("deletedAt") else kudos_out(d)
+        # Doubt marks and kudos ride along too, always (one taken off has no field left to send).
+        item["doubt"] = None if d.get("deletedAt") else doubt_out(d)
+        item["kudos"] = None if d.get("deletedAt") else kudos_out(d)
         items.append(item)
     until = max([int(d["reactedAt"]) for d in docs], default=int(since or 0))
     return {"items": items, "until": until, "more": len(docs) == 300}
@@ -2156,6 +2164,8 @@ def vote(user: ChatUser, group_id: str, seq: int, options) -> dict:
     if p.get("closed"):
         raise ChatError("poll_closed", "This poll is closed.", 409)
     n = len(p.get("options") or [])
+    if not isinstance(options, (list, tuple)):
+        options = []
     picked = sorted({int(i) for i in (options or []) if isinstance(i, (int, float, str)) and str(i).lstrip("-").isdigit()})
     if any(i < 0 or i >= n for i in picked):
         raise ChatError("bad_vote", "That option isn't in the poll.")
@@ -2910,9 +2920,9 @@ def search_users(query: str, coaching: Optional[str] = None, role: Optional[str]
         # Searching by name / phone / id: students only from the admin's own coachings (their
         # numbers are in the results); teachers from anywhere, to add a visiting teacher.
         allowed = list(dict.fromkeys(c.strip().lower() for c in students_from if c and c.strip()))
-        q["$and"] = [{"$or": [{"role": {"$in": ["teacher", "admin", "faculty", "mentor"]}}, {"coaching": {"$in": allowed}}]}]
+        q["$and"] = [{"$or": [{"role": {"$in": sorted(STAFF_ROLES)}}, {"coaching": {"$in": allowed}}]}]
     if role == "staff":
-        q["role"] = {"$in": ["teacher", "admin", "faculty", "mentor"]}
+        q["role"] = {"$in": sorted(STAFF_ROLES)}
     elif role:
         q["role"] = role
     out = []

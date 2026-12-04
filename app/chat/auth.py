@@ -25,7 +25,9 @@ from .mongo import db
 log = logging.getLogger(__name__)
 
 CACHE_TTL_S = 15 * 60
-STAFF_ROLES = {"teacher", "admin", "faculty", "mentor"}
+# Acadza roles that are teachers. "coaching" is the institute / teacher login (the app's teacher
+# tools treat it as a teacher too); it was missing here, so those teachers showed as students.
+STAFF_ROLES = {"teacher", "admin", "faculty", "mentor", "coaching"}
 
 
 @dataclass(frozen=True)

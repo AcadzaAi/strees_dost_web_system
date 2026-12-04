@@ -26,7 +26,8 @@ USERS = {"stu1": {"_id":"stu1","name":"Riya","role":"student","reference":"pace"
          "stu4": {"_id":"stu4","name":"Isha","role":"student","reference":"99+JEE","coachingBatch":[],
                   "meta":{"ioqmJuniorCourseEnrolled":True}},
          "teacher1": {"_id":"teacher1","name":"Anshul Sir","role":"teacher","reference":"pace","coachingBatch":[]},
-         "teacher2": {"_id":"teacher2","name":"Neha Ma'am","role":"teacher","reference":"pace","coachingBatch":[]}}
+         "teacher2": {"_id":"teacher2","name":"Neha Ma'am","role":"teacher","reference":"pace","coachingBatch":[]},
+         "coach1": {"_id":"coach1","name":"Ravi Sir","role":"coaching","reference":"pace","coachingBatch":[]}}
 def tok(uid, sig="good"):
     b=lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
     return f'{b({"alg":"HS256"})}.{b({"id":uid,"role":"student","exp":time.time()+3600})}.{sig}'
@@ -1490,4 +1491,19 @@ with mock.patch("app.chat.auth.requests.post", side_effect=fake_post):
         r = c.post("/api/chat/me/avatar", headers=T("stu1"), json={"avatar": av})
         assert r.status_code == 200 and c.get("/api/chat/me", headers=T("stu1")).get_json()["avatar"] == av, r.get_json()
     assert c.post("/api/chat/me/avatar", headers=T("stu1"), json={"avatar": "g4"}).status_code == 400
+# ── a "coaching" login is a teacher: found as one, healed if added as a student, can be made admin ──
+with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patch("app.chat.push.send_to_users"):
+    c = app.test_client()
+    T = lambda u: {"Authorization": "Bearer "+tok(u), "X-Chat-Device": "tphone-123", "X-Chat-Client": "1"}
+    assert c.get("/api/chat/me", headers=T("coach1")).get_json()["isStaff"] is True
+    found = [u for u in c.get("/api/chat/admin/users?q=Ravi", headers=T("teacher1")).get_json()["users"] if u["id"] == "coach1"]
+    assert found and found[0]["role"] == "coaching", found
+    staff = [u["id"] for u in c.get("/api/chat/admin/users?q=Ravi&role=staff", headers=T("teacher1")).get_json()["users"]]
+    assert "coach1" in staff, staff
+    gc = c.post("/api/chat/admin/groups", headers=T("teacher1"), json={"title": "Coach Lab", "type": "chat"}).get_json()["id"]
+    c.post(f"/api/chat/groups/{gc}/manage/members", headers=T("teacher1"), json={"members": [{"userId": "coach1", "role": "student"}]})
+    c.get("/api/chat/groups", headers=T("coach1"))                       # opening the chat heals the role
+    assert mongo.db().members.find_one({"groupId": gc, "userId": "coach1"})["role"] == "teacher"
+    assert c.post(f"/api/chat/groups/{gc}/manage/members/coach1/role", headers=T("teacher1"), json={"role": "admin"}).status_code == 200
+    assert mongo.db().members.find_one({"groupId": gc, "userId": "coach1"})["role"] == "admin"
 print("DOUBT / KUDOS / STREAK / STATUS / SEEN / SLOW / EXAM / QUIET / STRIKES / REVIEW / QOTD TESTS PASSED")
