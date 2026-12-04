@@ -1238,3 +1238,102 @@ with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patc
     gl = [g_ for g_ in c.get("/api/chat/groups", headers=T("stu1")).get_json()["groups"] if g_["type"] != "direct"][0]
     assert c.post(f"/api/chat/groups/{gl['id']}/delete-chat", headers=T("stu1")).status_code == 400
 print("DELETE CHAT TESTS PASSED")
+
+# ── pins, polls, scheduled messages ──
+with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patch("app.chat.push.send_to_users"):
+    c = app.test_client()
+    T = lambda u: {"Authorization": "Bearer "+tok(u), "X-Chat-Device": "tphone-123", "X-Chat-Client": "1"}
+    _svc._rate.clear(); _svc._react_times.clear(); mongo.db().members.update_many({}, {"$unset": {"restrictedUntil": ""}})
+    gp = c.post("/api/chat/admin/groups", headers=T("teacher1"), json={"title": "Poll Lab", "type": "chat"}).get_json()
+    gid = gp["id"]
+    c.post(f"/api/chat/groups/{gid}/manage/members", headers=T("teacher1"),
+           json={"members": [{"userId": "stu1", "name": "Riya"}, {"userId": "stu2", "name": "Aman"}]})
+    m1 = c.post(f"/api/chat/groups/{gid}/messages", headers=T("teacher1"), json={"clientId": "pp-1", "text": "Test on Sunday 9 AM"}).get_json()["message"]
+    # pin: admins only; shows in the group; a system note; delete takes the pin away
+    assert c.post(f"/api/chat/groups/{gid}/pin", headers=T("stu1"), json={"seq": m1["seq"]}).status_code == 403
+    r = c.post(f"/api/chat/groups/{gid}/pin", headers=T("teacher1"), json={"seq": m1["seq"]}).get_json()
+    assert r["ok"] and r["pinned"]["seq"] == m1["seq"] and r["pinned"]["text"] == "Test on Sunday 9 AM", r
+    mine = [g_ for g_ in c.get("/api/chat/groups", headers=T("stu1")).get_json()["groups"] if g_["id"] == gid][0]
+    assert mine["pinned"]["seq"] == m1["seq"], mine
+    notes = [m_["text"] for m_ in c.get(f"/api/chat/groups/{gid}/messages?after=0", headers=T("stu1")).get_json()["messages"] if m_["type"] == "system"]
+    assert any("pinned a message" in n for n in notes), notes
+    assert c.post(f"/api/chat/groups/{gid}/pin", headers=T("teacher1"), json={"seq": 1}).status_code == 404   # a system note
+    # editing the pinned message: the pin's text follows
+    c.patch(f"/api/chat/groups/{gid}/messages/{m1['seq']}", headers=T("teacher1"), json={"text": "Test on Sunday 10 AM"})
+    assert mongo.db().groups.find_one({"_id": gid})["pinned"]["text"] == "Test on Sunday 10 AM"
+    assert c.delete(f"/api/chat/groups/{gid}/pin", headers=T("teacher1")).get_json()["ok"]
+    assert "pinned" not in mongo.db().groups.find_one({"_id": gid})
+    c.post(f"/api/chat/groups/{gid}/pin", headers=T("teacher1"), json={"seq": m1["seq"]})
+    c.delete(f"/api/chat/groups/{gid}/messages/{m1['seq']}", headers=T("teacher1"))
+    assert "pinned" not in mongo.db().groups.find_one({"_id": gid})
+    # polls: admins only by default; options checked; votes; multi; retract; close
+    bad = c.post(f"/api/chat/groups/{gid}/polls", headers=T("stu1"), json={"clientId": "pl-s", "question": "Q?", "options": ["a", "b"]})
+    assert bad.status_code == 403 and bad.get_json()["error"] == "polls_off", bad.get_json()
+    for body in [{"question": "", "options": ["a", "b"]}, {"question": "Q", "options": ["a"]},
+                 {"question": "Q", "options": ["a", "A"]}, {"question": "Q", "options": [str(i) for i in range(11)]}]:
+        rr = c.post(f"/api/chat/groups/{gid}/polls", headers=T("teacher1"), json={"clientId": "pl-bad", **body})
+        assert rr.status_code == 400 and rr.get_json()["error"] == "bad_poll", (body, rr.get_json())
+    pl = c.post(f"/api/chat/groups/{gid}/polls", headers=T("teacher1"),
+                json={"clientId": "pl-1", "question": "Extra class on Sunday?", "options": ["Yes", "No", " ", "Maybe"]}).get_json()["message"]
+    assert pl["text"] == "Extra class on Sunday?" and [o["text"] for o in pl["poll"]["options"]] == ["Yes", "No", "Maybe"], pl
+    assert mongo.db().groups.find_one({"_id": gid})["lastMessage"]["text"].endswith("Extra class on Sunday?")
+    v = c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu1"), json={"options": [0]}).get_json()
+    assert v["poll"]["options"][0]["voters"] == ["stu1"], v
+    assert c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu2"), json={"options": [0, 1]}).status_code == 400
+    assert c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu2"), json={"options": [7]}).status_code == 400
+    v = c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu1"), json={"options": [2]}).get_json()
+    assert v["poll"]["options"][0]["voters"] == [] and v["poll"]["options"][2]["voters"] == ["stu1"], v   # changed my vote
+    v = c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu1"), json={"options": []}).get_json()
+    assert all(not o["voters"] for o in v["poll"]["options"]), v                                          # took it back
+    # votes come back with the reactions catch-up
+    since = c.get(f"/api/chat/groups/{gid}/reactions?since=0", headers=T("stu2")).get_json()
+    assert any(i_["seq"] == pl["seq"] and "poll" in i_ for i_ in since["items"]), since
+    assert c.patch(f"/api/chat/groups/{gid}/messages/{pl['seq']}", headers=T("teacher1"), json={"text": "x"}).status_code == 403
+    assert c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/close-poll", headers=T("stu1"), json={}).status_code == 403
+    assert c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/close-poll", headers=T("teacher1"), json={}).get_json()["poll"]["closed"]
+    assert c.post(f"/api/chat/groups/{gid}/messages/{pl['seq']}/vote", headers=T("stu2"), json={"options": [1]}).status_code == 409
+    multi = c.post(f"/api/chat/groups/{gid}/polls", headers=T("teacher1"),
+                   json={"clientId": "pl-2", "question": "Which chapters?", "options": ["Limits", "Matrices", "Vectors"], "multi": True}).get_json()["message"]
+    v = c.post(f"/api/chat/groups/{gid}/messages/{multi['seq']}/vote", headers=T("stu2"), json={"options": [0, 2]}).get_json()
+    assert v["poll"]["options"][0]["voters"] == ["stu2"] and v["poll"]["options"][2]["voters"] == ["stu2"], v
+    # a poll is moderated like a message
+    _cfg.set_for_tests({"messages": {"polls": "everyone"}})
+    rr = c.post(f"/api/chat/groups/{gid}/polls", headers=T("stu1"), json={"clientId": "pl-3", "question": "Best?", "options": ["Acadza", "join allen instead"]})
+    assert rr.status_code == 422 and rr.get_json()["error"] == "blocked", rr.get_json()
+    assert c.post(f"/api/chat/groups/{gid}/polls", headers=T("stu1"), json={"clientId": "pl-4", "question": "Revise?", "options": ["Yes", "No"]}).status_code == 200
+    _cfg.set_for_tests({"messages": {"polls": "off"}})
+    assert c.post(f"/api/chat/groups/{gid}/polls", headers=T("teacher1"), json={"clientId": "pl-5", "question": "Q?", "options": ["a", "b"]}).status_code == 403
+    _cfg.set_for_tests({})
+    # scheduled: teachers only; time checks; list / cancel; goes out when due, once
+    now = int(time.time() * 1000)
+    assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("stu1"), json={"text": "hi", "sendAt": now + 3_600_000}).status_code == 403
+    assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "hi", "sendAt": now + 5_000}).status_code == 400
+    assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "hi", "sendAt": now + 40 * 86_400_000}).status_code == 400
+    assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "", "sendAt": now + 3_600_000}).status_code == 400
+    a = c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "Good morning, test at 9", "sendAt": now + 3_600_000}).get_json()["item"]
+    b = c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "Cancel me", "sendAt": now + 7_200_000}).get_json()["item"]
+    items = c.get(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1")).get_json()["items"]
+    assert [i_["id"] for i_ in items] == [a["id"], b["id"]] and items[0]["mine"], items
+    assert c.get(f"/api/chat/groups/{gid}/scheduled", headers=T("stu1")).get_json()["items"] == []
+    assert c.delete(f"/api/chat/groups/{gid}/scheduled/{b['id']}", headers=T("stu1")).status_code == 403
+    assert c.delete(f"/api/chat/groups/{gid}/scheduled/{b['id']}", headers=T("teacher1")).get_json()["ok"]
+    assert _svc.send_due_scheduled() == 0                                   # not due yet
+    mongo.db().scheduled.update_one({"_id": a["id"]}, {"$set": {"sendAt": now - 1}})
+    before = mongo.db().messages.count_documents({"groupId": gid})
+    assert _svc.send_due_scheduled() == 1 and _svc.send_due_scheduled() == 0
+    sent = mongo.db().messages.find_one({"groupId": gid, "clientId": f"sch-{a['id']}"})
+    assert sent and sent["text"] == "Good morning, test at 9" and sent["senderId"] == "teacher1", sent
+    assert mongo.db().messages.count_documents({"groupId": gid}) == before + 1
+    assert mongo.db().scheduled.find_one({"_id": a["id"]})["status"] == "sent"
+    assert c.get(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1")).get_json()["items"] == []
+    # the teacher was removed before it was due: it fails, says why, and can be cleared
+    x = c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "after removal", "sendAt": now + 3_600_000}).get_json()["item"]
+    mongo.db().scheduled.update_one({"_id": x["id"]}, {"$set": {"sendAt": now - 1}})
+    mongo.db().groups.update_one({"_id": gid}, {"$set": {"type": "announcement"}})
+    mongo.db().members.update_one({"groupId": gid, "userId": "teacher1"}, {"$set": {"role": "teacher"}})
+    _svc.send_due_scheduled()
+    assert mongo.db().scheduled.find_one({"_id": x["id"]})["status"] == "failed"
+    _cfg.set_for_tests({"messages": {"schedule": False}})
+    assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "hi", "sendAt": now + 3_600_000}).status_code == 403
+    _cfg.set_for_tests({})
+print("PIN / POLL / SCHEDULE TESTS PASSED")

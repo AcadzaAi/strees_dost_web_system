@@ -284,7 +284,25 @@ def message_out(m: dict, avatars: Optional[dict] = None) -> dict:
         "reactedAt": int(m.get("reactedAt") or 0),
         "mentions": [] if deleted else [{"userId": x.get("u", ""), "name": x.get("n", "")} for x in m.get("mentions") or []],
         "mentionAll": bool(m.get("mentionAll")) and not deleted,
+        "poll": None if deleted else poll_out(m),
     }
+
+
+def poll_out(m: dict) -> Optional[dict]:
+    """A poll's question, its options with who picked each, and whether it is closed."""
+    p = m.get("poll")
+    if not isinstance(p, dict):
+        return None
+    opts = [str(o) for o in p.get("options") or []]
+    voters: list[list[str]] = [[] for _ in opts]
+    for v in (p.get("votes") or {}).values():
+        if not isinstance(v, dict):
+            continue
+        for i in v.get("o") or []:
+            if isinstance(i, int) and 0 <= i < len(opts):
+                voters[i].append(v.get("u", ""))
+    return {"question": p.get("question", ""), "multi": bool(p.get("multi")), "closed": bool(p.get("closed")),
+            "options": [{"text": t, "voters": voters[i]} for i, t in enumerate(opts)]}
 
 
 def reactions_out(m: dict) -> list[dict]:
@@ -500,6 +518,7 @@ def group_out(g: dict, member: Optional[dict] = None, viewer: Optional[str] = No
         # Admins see how many students are waiting for an answer.
         "requestCount": int(g.get("pendingRequests") or 0) if m.get("role") == "admin" else 0,
         "updatedAt": int((g.get("lastMessage") or {}).get("createdAt") or g.get("createdAt") or 0),
+        "pinned": _pinned_out(g),
         "peer": None,
     }
     if g.get("type") == "direct" and viewer:
@@ -880,9 +899,13 @@ def _strike(user: ChatUser, group_id: str, reasons) -> None:
 
 def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
                  reply_to_seq: Optional[int] = None, origin_sid: Optional[str] = None,
-                 media_in: Optional[dict] = None, mentions_in=None) -> dict:
+                 media_in: Optional[dict] = None, mentions_in=None, poll_in: Optional[dict] = None) -> dict:
     started = time.time()
     text = (text or "").strip()
+    poll = _clean_poll(poll_in) if poll_in is not None else None
+    if poll:
+        text = poll["question"]                    # the question is the message's text (previews, search)
+        media_in = None
     client_id = (client_id or "").strip()[:64] or secrets.token_hex(8)
     if not text and not media_in:
         raise ChatError("empty", "Type a message first.")
@@ -908,16 +931,21 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
         raise ChatError("read_only", "Only admins can send messages in this group.", 403)
     if not _rate_ok(user.id):
         raise ChatError("slow_down", "You're sending messages too fast.", 429)
+    if poll and not _can_make_poll(user, g, member):
+        raise ChatError("polls_off", "Only the group's admins can create polls here." if chatconfig.polls_mode() != "off"
+                        else "Polls are switched off right now.", 403)
 
     is_staff = member.get("role") in STAFF_MEMBER_ROLES or user.is_staff
+    # A poll's options are checked like its question.
+    screened = text + ("\n" + "\n".join(poll["options"]) if poll else "")
     # Word lists, links, phone numbers: checked here, instantly. The AI check runs right after
     # delivery (it is a call to OpenAI) and takes the message down if it finds abuse.
-    can_link = _can_send_links(user, member) if text and moderation.has_link(text) else None
-    verdict = moderation.check(text, is_staff=is_staff, ai=False, can_link=can_link) if text else moderation.Verdict(allowed=True)
+    can_link = _can_send_links(user, member) if screened and moderation.has_link(screened) else None
+    verdict = moderation.check(screened, is_staff=is_staff, ai=False, can_link=can_link) if screened else moderation.Verdict(allowed=True)
     if not verdict.allowed:
         db().moderation.insert_one({
             "kind": "blocked", "groupId": group_id, "userId": user.id, "name": user.name,
-            "text": text, "reasons": verdict.reasons, "createdAt": now_ms(),
+            "text": screened, "reasons": verdict.reasons, "createdAt": now_ms(),
         })
         _strike(user, group_id, verdict.reasons)
         raise ChatError("blocked", verdict.message, 422)
@@ -945,6 +973,9 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
         doc["mentions"] = mentioned
     if everyone:
         doc["mentionAll"] = True
+    if poll:
+        doc["poll"] = {"question": poll["question"], "options": poll["options"], "multi": poll["multi"],
+                       "votes": {}, "closed": False}
     if attached:
         doc["media"] = attached
         # Counts towards today's limit and the storage total.
@@ -985,7 +1016,7 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
     def after() -> None:
         try:
             shown = display_name(doc["senderRole"], doc["senderName"], doc.get("rollNo"))
-            preview = (media.label(attached) + (" " + text if text else "")) if attached else text
+            preview = (media.label(attached) + (" " + text if text else "")) if attached else _push_text(doc)
             last = {"seq": seq, "text": preview[:160], "senderName": shown, "senderId": user.id, "createdAt": doc["createdAt"]}
             db().groups.update_one({"_id": group_id}, {"$set": {"lastMessage": last}})
             db().members.update_one({"_id": member["_id"]}, {"$max": {"lastReadSeq": seq, "lastDeliveredSeq": seq}})
@@ -997,7 +1028,7 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
             log.exception("chat: after-send bookkeeping failed for %s", doc["_id"])
         if text and not is_staff:
             try:
-                ai_review.submit(text, _on_ai_verdict(user, g, doc, already_alerted=verdict.alert))
+                ai_review.submit(screened, _on_ai_verdict(user, g, doc, already_alerted=verdict.alert))
             except Exception:  # noqa: BLE001
                 log.exception("chat: AI check failed for %s", doc["_id"])
         # Photos and PDFs from anyone: checked for nudity on this server; gone in a second or two if so.
@@ -1126,6 +1157,8 @@ def _take_down(user: ChatUser, group_id: str, doc: dict, reasons: list) -> None:
 
 
 def _push_text(doc: dict) -> str:
+    if doc.get("poll"):
+        return "\U0001F4CA " + doc.get("text", "")
     if doc.get("media"):
         return media.label(doc["media"]) + (" " + doc["text"] if doc.get("text") else "")
     return doc.get("text", "")
@@ -1446,6 +1479,7 @@ def delete_message(user: ChatUser, group_id: str, seq: int) -> dict:
         db().groups.update_one({"_id": group_id}, {"$set": {"lastMessage.text": "This message was deleted", "lastMessage.deleted": True}})
     payload = {"groupId": group_id, "seq": int(seq), "id": msg["_id"], "byAdmin": msg["senderId"] != user.id}
     _emit("message_deleted", payload, group_room(group_id))
+    _unpin_if(group_id, int(seq))
     md = msg.get("media") or {}
     key = md.get("key")
     if key and not md.get("expired"):
@@ -1465,6 +1499,8 @@ def edit_message(user: ChatUser, group_id: str, seq: int, text: str) -> dict:
         raise ChatError("no_message", "That message is gone.", 404)
     if msg["senderId"] != user.id:
         raise ChatError("forbidden", "You can only edit your own messages.", 403)
+    if msg.get("poll"):
+        raise ChatError("no_edit_poll", "Polls can't be edited. Delete it and create a new one.", 403)
     window = chatconfig.edit_minutes()
     if now_ms() - int(msg["createdAt"]) > window * 60_000:
         span = f"{window // 60} hour{'s' if window // 60 != 1 else ''}" if window % 60 == 0 else f"{window} minutes"
@@ -1494,6 +1530,10 @@ def edit_message(user: ChatUser, group_id: str, seq: int, text: str) -> dict:
         db().groups.update_one({"_id": group_id}, {"$set": {"lastMessage.text": preview[:160]}})
     out = message_out(msg)
     _emit("message_edited", {"groupId": group_id, "seq": int(seq), "text": text, "editedAt": at}, group_room(group_id))
+    pinned = (db().groups.find_one({"_id": group_id}, projection={"pinned": 1}) or {}).get("pinned") or {}
+    if pinned.get("seq") == int(seq):
+        db().groups.update_one({"_id": group_id}, {"$set": {"pinned.text": _pin_preview(msg)}})
+        _emit("group_updated", {"groupId": group_id}, group_room(group_id))
     if text and not is_staff:
         _background(lambda: ai_review.submit(text, _on_ai_verdict(user, g, msg, already_alerted=verdict.alert)))
     return out
@@ -1663,11 +1703,274 @@ def reactions_since(user: ChatUser, group_id: str, since: int) -> dict:
     """Reactions that changed after `since` (ms), for a phone that was offline when they came."""
     membership(group_id, user.id)
     docs = list(db().messages.find({"groupId": group_id, "reactedAt": {"$gt": int(since or 0)}},
-                                   projection={"seq": 1, "reactions": 1, "reactedAt": 1, "deletedAt": 1})
+                                   projection={"seq": 1, "reactions": 1, "reactedAt": 1, "deletedAt": 1, "poll": 1})
                 .sort("reactedAt", 1).limit(300))
-    items = [{"seq": d["seq"], "reactions": [] if d.get("deletedAt") else reactions_out(d)} for d in docs]
+    items = []
+    for d in docs:
+        item = {"seq": d["seq"], "reactions": [] if d.get("deletedAt") else reactions_out(d)}
+        if d.get("poll"):                          # votes ride along with reactions
+            item["poll"] = None if d.get("deletedAt") else poll_out(d)
+        items.append(item)
     until = max([int(d["reactedAt"]) for d in docs], default=int(since or 0))
     return {"items": items, "until": until, "more": len(docs) == 300}
+
+
+# ── pinned message ───────────────────────────────────────────────────────────────────────────
+
+def _pin_preview(msg: dict) -> str:
+    if msg.get("poll"):
+        return ("\U0001F4CA " + (msg.get("text") or ""))[:160]
+    if msg.get("media"):
+        return (media.label(msg["media"]) + (" " + msg["text"] if msg.get("text") else ""))[:160]
+    return (msg.get("text") or "")[:160]
+
+
+def _pinned_out(g: dict) -> Optional[dict]:
+    p = g.get("pinned")
+    if not isinstance(p, dict) or not p.get("seq"):
+        return None
+    return {"seq": int(p["seq"]), "text": p.get("text", ""), "senderName": p.get("senderName", ""),
+            "by": p.get("by", ""), "at": int(p.get("at") or 0)}
+
+
+def pin_message(user: ChatUser, group_id: str, seq: int) -> dict:
+    """Group admins pin one message to the top of the chat (a new pin replaces the old one)."""
+    if not chatconfig.pins_on():
+        raise ChatError("pins_off", "Pinning is switched off right now.", 503)
+    g, me = require_group_admin(user, group_id)
+    msg = db().messages.find_one({"groupId": group_id, "seq": int(seq)})
+    if not msg or msg.get("type") == "system" or msg.get("deletedAt"):
+        raise ChatError("no_message", "That message is gone.", 404)
+    pinned = {"seq": int(seq), "text": _pin_preview(msg),
+              "senderName": display_name(msg.get("senderRole", "student"), msg.get("senderName", ""), msg.get("rollNo")),
+              "by": user.id, "at": now_ms()}
+    if (g.get("pinned") or {}).get("seq") != int(seq):
+        db().groups.update_one({"_id": group_id}, {"$set": {"pinned": pinned}})
+        system_message(group_id, f"{_who(user, me)} pinned a message")
+        _emit("group_updated", {"groupId": group_id}, group_room(group_id))
+    return _pinned_out({"pinned": pinned}) or {}
+
+
+def unpin_message(user: ChatUser, group_id: str) -> None:
+    g, _ = require_group_admin(user, group_id)
+    if g.get("pinned"):
+        db().groups.update_one({"_id": group_id}, {"$unset": {"pinned": ""}})
+        _emit("group_updated", {"groupId": group_id}, group_room(group_id))
+
+
+def _unpin_if(group_id: str, seq: int) -> None:
+    """The pinned message was deleted: the pin goes with it."""
+    res = db().groups.update_one({"_id": group_id, "pinned.seq": seq}, {"$unset": {"pinned": ""}})
+    if res.modified_count:
+        _emit("group_updated", {"groupId": group_id}, group_room(group_id))
+
+
+# ── polls ────────────────────────────────────────────────────────────────────────────────────
+
+POLL_MAX_OPTIONS = 10
+POLL_QUESTION_MAX = 300
+POLL_OPTION_MAX = 100
+
+
+def _clean_poll(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ChatError("bad_poll", "That poll isn't complete.")
+    question = str(raw.get("question") or "").strip()
+    if not question:
+        raise ChatError("bad_poll", "Type the poll's question.")
+    if len(question) > POLL_QUESTION_MAX:
+        raise ChatError("bad_poll", f"The question can be up to {POLL_QUESTION_MAX} characters.")
+    options: list[str] = []
+    for o in raw.get("options") or []:
+        t = str(o or "").strip()
+        if not t:
+            continue
+        if len(t) > POLL_OPTION_MAX:
+            raise ChatError("bad_poll", f"Each option can be up to {POLL_OPTION_MAX} characters.")
+        if t.lower() in (x.lower() for x in options):
+            raise ChatError("bad_poll", "Two options are the same.")
+        options.append(t)
+    if len(options) < 2:
+        raise ChatError("bad_poll", "A poll needs at least 2 options.")
+    if len(options) > POLL_MAX_OPTIONS:
+        raise ChatError("bad_poll", f"A poll can have up to {POLL_MAX_OPTIONS} options.")
+    return {"question": question, "options": options, "multi": bool(raw.get("multi"))}
+
+
+def _can_make_poll(user: ChatUser, g: dict, member: dict) -> bool:
+    mode = chatconfig.polls_mode()
+    if mode == "off":
+        return False
+    if mode == "everyone":
+        return True
+    return member.get("role") == "admin" or (g.get("type") == "direct" and user.is_staff)
+
+
+def vote(user: ChatUser, group_id: str, seq: int, options) -> dict:
+    """My choice in a poll: a list of option numbers ([] takes my vote back). Everyone sees the
+    new counts at once."""
+    member = membership(group_id, user.id)
+    if (member.get("restrictedUntil") or 0) > now_ms():
+        raise ChatError("restricted", "A teacher has paused your messages in this group for a while.", 403)
+    msg = db().messages.find_one({"groupId": group_id, "seq": int(seq)})
+    if not msg or msg.get("deletedAt") or not isinstance(msg.get("poll"), dict):
+        raise ChatError("no_message", "That poll is gone.", 404)
+    p = msg["poll"]
+    if p.get("closed"):
+        raise ChatError("poll_closed", "This poll is closed.", 409)
+    n = len(p.get("options") or [])
+    picked = sorted({int(i) for i in (options or []) if isinstance(i, (int, float, str)) and str(i).lstrip("-").isdigit()})
+    if any(i < 0 or i >= n for i in picked):
+        raise ChatError("bad_vote", "That option isn't in the poll.")
+    if len(picked) > 1 and not p.get("multi"):
+        raise ChatError("bad_vote", "Pick one option.")
+    if not _react_rate_ok(user.id):
+        raise ChatError("slow_down", "You're voting too fast.", 429)
+    slot = user.id.replace(".", "_").replace("$", "_")
+    at = now_ms()
+    if picked:
+        change = {"$set": {f"poll.votes.{slot}": {"u": user.id, "o": picked, "at": at}, "reactedAt": at}}
+    else:
+        change = {"$unset": {f"poll.votes.{slot}": ""}, "$set": {"reactedAt": at}}
+    fresh = db().messages.find_one_and_update({"_id": msg["_id"]}, change, return_document=ReturnDocument.AFTER)
+    payload = {"groupId": group_id, "seq": int(seq), "poll": poll_out(fresh), "reactedAt": at}
+    _emit("poll", payload, group_room(group_id))
+    return payload
+
+
+def close_poll(user: ChatUser, group_id: str, seq: int, closed: bool = True) -> dict:
+    """The poll's creator or a group admin stops (or reopens) the voting."""
+    member = membership(group_id, user.id)
+    msg = db().messages.find_one({"groupId": group_id, "seq": int(seq)})
+    if not msg or msg.get("deletedAt") or not isinstance(msg.get("poll"), dict):
+        raise ChatError("no_message", "That poll is gone.", 404)
+    if msg["senderId"] != user.id and member.get("role") != "admin":
+        raise ChatError("forbidden", "Only who made the poll, or an admin, can close it.", 403)
+    at = now_ms()
+    fresh = db().messages.find_one_and_update({"_id": msg["_id"]}, {"$set": {"poll.closed": bool(closed), "reactedAt": at}},
+                                              return_document=ReturnDocument.AFTER)
+    payload = {"groupId": group_id, "seq": int(seq), "poll": poll_out(fresh), "reactedAt": at}
+    _emit("poll", payload, group_room(group_id))
+    return payload
+
+
+# ── scheduled messages ───────────────────────────────────────────────────────────────────────
+
+SCHEDULE_MIN_AHEAD_MS = 60_000
+SCHEDULE_MAX_PENDING = 50
+
+
+def _scheduled_out(d: dict, viewer: str) -> dict:
+    return {"id": d["_id"], "groupId": d["groupId"], "text": d.get("text", ""), "sendAt": int(d["sendAt"]),
+            "createdAt": int(d.get("createdAt") or 0), "status": d.get("status", "pending"),
+            "error": d.get("error") or "", "senderName": d.get("senderName", ""), "mine": d.get("userId") == viewer}
+
+
+def _can_schedule(user: ChatUser, g: dict, member: dict) -> bool:
+    return chatconfig.schedule_on() and _can_post(g, member) and (
+        member.get("role") in STAFF_MEMBER_ROLES or user.is_staff)
+
+
+def schedule_message(user: ChatUser, group_id: str, text: str, send_at: int) -> dict:
+    """Teachers write a message now and it goes out at send_at (ms), as if sent then."""
+    g = group_or_404(group_id)
+    member = membership(group_id, user.id)
+    if not _can_schedule(user, g, member):
+        raise ChatError("schedule_off", "Only teachers can schedule messages here." if chatconfig.schedule_on()
+                        else "Scheduled messages are switched off right now.", 403)
+    text = (text or "").strip()
+    if not text:
+        raise ChatError("empty", "Type a message first.")
+    if len(text) > settings.MAX_TEXT_LENGTH:
+        raise ChatError("too_long", f"Messages can be up to {settings.MAX_TEXT_LENGTH} characters.")
+    now = now_ms()
+    try:
+        send_at = int(send_at)
+    except (TypeError, ValueError):
+        raise ChatError("bad_time", "Pick a time to send it.")
+    if send_at < now + SCHEDULE_MIN_AHEAD_MS:
+        raise ChatError("bad_time", "Pick a time at least a minute from now.")
+    days = chatconfig.schedule_max_days()
+    if send_at > now + days * 86_400_000:
+        raise ChatError("bad_time", f"Messages can be scheduled up to {days} days ahead.")
+    if db().scheduled.count_documents({"groupId": group_id, "userId": user.id, "status": "pending"}) >= SCHEDULE_MAX_PENDING:
+        raise ChatError("too_many", f"You can have up to {SCHEDULE_MAX_PENDING} scheduled messages in a group.", 429)
+    can_link = _can_send_links(user, member) if moderation.has_link(text) else None
+    verdict = moderation.check(text, is_staff=True, ai=False, can_link=can_link)
+    if not verdict.allowed:
+        raise ChatError("blocked", verdict.message, 422)
+    doc = {"_id": "s_" + secrets.token_hex(8), "groupId": group_id, "userId": user.id, "text": text,
+           "sendAt": send_at, "createdAt": now, "status": "pending",
+           "senderName": display_name(member.get("role", "teacher"), member.get("name") or user.name, member.get("rollNo")),
+           "user": {"id": user.id, "name": user.name, "role": user.role, "coaching": user.coaching,
+                    "batches": list(user.batches), "isAdmin": user.is_admin}}
+    db().scheduled.insert_one(doc)
+    return _scheduled_out(doc, user.id)
+
+
+def list_scheduled(user: ChatUser, group_id: str) -> list[dict]:
+    """Waiting to go out (and any that couldn't go). Mine; group admins see everyone's."""
+    member = membership(group_id, user.id)
+    q: dict = {"groupId": group_id, "status": {"$in": ["pending", "failed"]}}
+    if member.get("role") != "admin":
+        q["userId"] = user.id
+    return [_scheduled_out(d, user.id) for d in db().scheduled.find(q).sort("sendAt", 1).limit(200)]
+
+
+def cancel_scheduled(user: ChatUser, group_id: str, sched_id: str) -> None:
+    member = membership(group_id, user.id)
+    d = db().scheduled.find_one({"_id": sched_id, "groupId": group_id})
+    if not d or d.get("status") not in ("pending", "failed"):
+        raise ChatError("no_scheduled", "That message has already gone or was cancelled.", 404)
+    if d.get("userId") != user.id and member.get("role") != "admin":
+        raise ChatError("forbidden", "You can only cancel your own scheduled messages.", 403)
+    db().scheduled.update_one({"_id": sched_id, "status": d["status"]}, {"$set": {"status": "cancelled", "cancelledAt": now_ms()}})
+
+
+def send_due_scheduled(limit: int = 50) -> int:
+    """Sends every scheduled message whose time has come. Each is claimed first, so two workers
+    never send one twice, and it goes with a fixed clientId, so a retry can't double it."""
+    sent = 0
+    for _ in range(limit):
+        d = db().scheduled.find_one_and_update(
+            {"status": "pending", "sendAt": {"$lte": now_ms()}},
+            {"$set": {"status": "sending", "claimedAt": now_ms()}},
+            sort=[("sendAt", 1)], return_document=ReturnDocument.AFTER)
+        if not d:
+            break
+        u = d.get("user") or {}
+        who = ChatUser(id=u.get("id") or d["userId"], name=u.get("name") or "", role=u.get("role") or "teacher",
+                       coaching=u.get("coaching") or "", batches=tuple(u.get("batches") or ()),
+                       is_admin=bool(u.get("isAdmin")))
+        try:
+            m = send_message(who, d["groupId"], f"sch-{d['_id']}", d.get("text", ""))
+            db().scheduled.update_one({"_id": d["_id"]}, {"$set": {"status": "sent", "sentAt": now_ms(), "seq": m.get("seq")}})
+            sent += 1
+        except ChatError as e:
+            if e.code == "slow_down":              # several due at once: the rest go on the next round
+                db().scheduled.update_one({"_id": d["_id"]}, {"$set": {"status": "pending"}})
+                break
+            db().scheduled.update_one({"_id": d["_id"]}, {"$set": {"status": "failed", "error": e.message}})
+        except Exception:  # noqa: BLE001
+            log.exception("chat: scheduled %s failed", d["_id"])
+            db().scheduled.update_one({"_id": d["_id"]}, {"$set": {"status": "failed", "error": "Couldn't send it."}})
+    # Claimed but never finished (the server restarted mid-send): back in line; the fixed
+    # clientId makes a second try return the message that already went, if it did.
+    db().scheduled.update_many({"status": "sending", "claimedAt": {"$lt": now_ms() - 5 * 60_000}},
+                               {"$set": {"status": "pending"}})
+    return sent
+
+
+def start_scheduler() -> None:
+    def loop() -> None:
+        while True:
+            try:
+                send_due_scheduled()
+            except Exception:  # noqa: BLE001
+                log.exception("chat: scheduled messages failed")
+            time.sleep(15)
+    from ..extensions import socketio
+    socketio.start_background_task(loop)
 
 
 def report_message(user: ChatUser, group_id: str, seq: int, reason: str) -> None:

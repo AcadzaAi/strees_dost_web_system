@@ -34,6 +34,7 @@ def init_chat(app: Flask) -> None:
         mongo.warm()                       # database connections open before the first message
         push.warm_up()
         service.start_media_sweeper()      # files older than chatConfig.media.retentionDays
+        service.start_scheduler()          # scheduled messages go out on time
         from . import chatconfig
         chatconfig.start_watch()           # chatConfig edits in Firebase apply at once
 

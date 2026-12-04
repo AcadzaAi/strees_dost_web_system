@@ -90,6 +90,15 @@ DEFAULTS: dict[str, Any] = {
         # The line at the top of every chat (under the group name). null: the app's own text;
         # "": no line; any text: that text.
         "rulesNote": None,
+        # Group admins pin one message to the top of a chat.
+        "pins": True,
+        # Who may create polls: "admins" (group admins), "everyone", or "off".
+        "polls": "admins",
+        # Teachers schedule a message to go out later, up to scheduleMaxDays ahead.
+        "schedule": True,
+        "scheduleMaxDays": 30,
+        # Quick replies for teachers (a list of texts), offered from the ⚡ button in the chat.
+        "templates": [],
     },
 }
 
@@ -271,6 +280,23 @@ def show_online() -> bool:
 
 def reactions_on() -> bool:
     return bool(get()["messages"].get("reactions", True))
+
+
+def pins_on() -> bool:
+    return bool(get()["messages"].get("pins", True))
+
+
+def polls_mode() -> str:
+    v = str(get()["messages"].get("polls") or "admins").strip().lower()
+    return v if v in ("admins", "everyone", "off") else "admins"
+
+
+def schedule_on() -> bool:
+    return bool(get()["messages"].get("schedule", True))
+
+
+def schedule_max_days() -> int:
+    return max(1, min(365, int(get()["messages"].get("scheduleMaxDays") or 30)))
 
 
 def public() -> dict[str, Any]:

@@ -216,6 +216,65 @@ def reactions(group_id):
     return jsonify(service.reactions_since(g.chat_user, group_id, _int("since") or 0))
 
 
+@bp.post("/groups/<group_id>/pin")
+@require_user
+def pin(group_id):
+    """{seq}: group admins pin that message to the top of the chat."""
+    return jsonify({"ok": True, "pinned": service.pin_message(g.chat_user, group_id, int(_body().get("seq", 0)))})
+
+
+@bp.delete("/groups/<group_id>/pin")
+@require_user
+def unpin(group_id):
+    service.unpin_message(g.chat_user, group_id)
+    return jsonify({"ok": True})
+
+
+@bp.post("/groups/<group_id>/polls")
+@require_user
+def create_poll(group_id):
+    """{clientId, question, options: [..], multi}: a poll in the chat."""
+    b = _body()
+    msg = service.send_message(g.chat_user, group_id, b.get("clientId", ""), "", b.get("replyToSeq"),
+                               poll_in={"question": b.get("question"), "options": b.get("options"), "multi": b.get("multi")})
+    return jsonify({"ok": True, "message": msg})
+
+
+@bp.post("/groups/<group_id>/messages/<int:seq>/vote")
+@require_user
+def vote(group_id, seq):
+    """{options: [0, 2]}: my choice in a poll; [] takes it back."""
+    return jsonify({"ok": True, **service.vote(g.chat_user, group_id, seq, _body().get("options") or [])})
+
+
+@bp.post("/groups/<group_id>/messages/<int:seq>/close-poll")
+@require_user
+def close_poll(group_id, seq):
+    """{closed: true|false}: stop or reopen the voting."""
+    return jsonify({"ok": True, **service.close_poll(g.chat_user, group_id, seq, bool(_body().get("closed", True)))})
+
+
+@bp.get("/groups/<group_id>/scheduled")
+@require_user
+def scheduled(group_id):
+    return jsonify({"ok": True, "items": service.list_scheduled(g.chat_user, group_id)})
+
+
+@bp.post("/groups/<group_id>/scheduled")
+@require_user
+def schedule(group_id):
+    """{text, sendAt (ms)}: a teacher's message that goes out later."""
+    b = _body()
+    return jsonify({"ok": True, "item": service.schedule_message(g.chat_user, group_id, b.get("text", ""), b.get("sendAt"))})
+
+
+@bp.delete("/groups/<group_id>/scheduled/<sched_id>")
+@require_user
+def cancel_scheduled(group_id, sched_id):
+    service.cancel_scheduled(g.chat_user, group_id, sched_id)
+    return jsonify({"ok": True})
+
+
 @bp.get("/groups/<group_id>/messages/<int:seq>/info")
 @require_user
 def message_info(group_id, seq):
