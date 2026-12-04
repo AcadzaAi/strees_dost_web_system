@@ -26,7 +26,7 @@ import time
 from collections import deque
 from typing import Any, Optional
 
-from pymongo import ReturnDocument
+from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import DuplicateKeyError
 
 from . import ai_review, chatconfig, media, media_scan, moderation, presence, push, settings
@@ -2537,18 +2537,24 @@ def delete_group(user: ChatUser, group_id: str) -> None:
     if g.get("type") == "direct" or g.get("createdBy") != user.id:
         raise ChatError("forbidden", "Only the person who created the group can delete it.", 403)
     ids = [m["userId"] for m in db().members.find({"groupId": group_id}, projection={"userId": 1})]
-    kept = sum(int((m.get("media") or {}).get("size") or 0) for m in db().messages.find(
-        {"groupId": group_id, "media.key": {"$exists": True}, "media.expired": {"$ne": True}, "deletedAt": {"$exists": False}},
-        projection={"media.size": 1}))
-    _add_stored(-kept)
-    db().messages.delete_many({"groupId": group_id})
-    db().members.delete_many({"groupId": group_id})
+    # The group and its members go now (it disappears for everyone at once); its messages and
+    # files can be many, so they are cleared after the answer has gone back to the phone.
     db().groups.delete_one({"_id": group_id})
+    db().members.delete_many({"groupId": group_id})
     for uid in ids:
         _emit("group_removed", {"groupId": group_id}, user_room(uid))
         _join_live(uid, group_id, False)
-    if media.enabled():
-        _background(lambda: media.delete_group(group_id))
+
+    def clear_messages() -> None:
+        kept = sum(int((m.get("media") or {}).get("size") or 0) for m in db().messages.find(
+            {"groupId": group_id, "media.key": {"$exists": True}, "media.expired": {"$ne": True}, "deletedAt": {"$exists": False}},
+            projection={"media.size": 1}))
+        _add_stored(-kept)
+        db().messages.delete_many({"groupId": group_id})
+        if media.enabled():
+            media.delete_group(group_id)
+
+    _background(clear_messages)
 
 
 def _is_teacher(user_id: str) -> bool:
@@ -2565,33 +2571,46 @@ def add_members(group_id: str, members: list[dict], source: str = "manual", adde
     g = group_or_404(group_id)
     added = 0
     newly: list[str] = []
+    # One person per id (the last entry wins), then ONE read and ONE batched write for everyone:
+    # adding 200 students used to be 400 trips to the database, one after another.
+    wanted: dict[str, dict] = {}
     for m in members:
         uid = str(m.get("userId") or "").strip()
-        if not uid:
-            continue
+        if uid:
+            wanted[uid] = m
+    if not wanted:
+        return 0
+    known = {d["userId"]: d for d in db().members.find(
+        {"groupId": group_id, "userId": {"$in": list(wanted)}}, projection={"userId": 1, "removed": 1, "role": 1, "left": 1})}
+    ops = []
+    stamp = now_ms()
+    for uid, m in wanted.items():
         role = m.get("role") if m.get("role") in MEMBER_ROLES else "student"
         changes: dict = {"role": role, "removed": False}
         if (m.get("name") or "").strip():
             changes["name"] = m["name"].strip()
         if m.get("rollNo") not in (None, ""):
             changes["rollNo"] = str(m["rollNo"]).strip()
-        before = db().members.find_one({"groupId": group_id, "userId": uid}, projection={"removed": 1, "role": 1, "left": 1})
+        before = known.get(uid)
         if before and before.get("left") and source not in ("manual", "request"):
             continue                                    # left by themselves: only "Add back" (or their own request) brings them in
         changes["left"] = False
         if before and not before.get("removed") and before.get("role") == "admin" and role != "admin":
             changes["role"] = "admin"                   # adding again never demotes an admin
-        db().members.update_one(
+        ops.append(UpdateOne(
             {"groupId": group_id, "userId": uid},
             {"$set": changes, "$addToSet": {"sources": source},
-             "$setOnInsert": {"joinedAt": now_ms(), "lastReadSeq": 0, "lastDeliveredSeq": 0, "muted": False}},
+             "$setOnInsert": {"joinedAt": stamp, "lastReadSeq": 0, "lastDeliveredSeq": 0, "muted": False}},
             upsert=True,
-        )
+        ))
         if before is None or before.get("removed"):
             added += 1
             newly.append(uid)
-            _join_live(uid, group_id, True)
-            _emit("group_added", {"groupId": group_id}, user_room(uid))
+    if ops:
+        db().members.bulk_write(ops, ordered=False)
+    for uid in newly:
+        _join_live(uid, group_id, True)
+        _emit("group_added", {"groupId": group_id}, user_room(uid))
     if added:
         db().groups.update_one({"_id": group_id}, {"$inc": {"memberCount": added}})
     if newly and source != "request":
@@ -2620,6 +2639,8 @@ def admin_add_members(user: ChatUser, group_id: str, members: list[dict], source
         label = _source_label(source)
         system_message(group_id, f"{_who(user, me)} added {added} {'person' if added == 1 else 'people'}"
                                  + (f" {label}" if label else ""))
+        # Every admin's screen (member count, lists) catches up at once.
+        _emit("group_updated", {"groupId": group_id}, group_room(group_id))
     return added
 
 
