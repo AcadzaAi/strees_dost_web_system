@@ -1267,9 +1267,11 @@ with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patc
     c.post(f"/api/chat/groups/{gid}/pin", headers=T("teacher1"), json={"seq": m1["seq"]})
     c.delete(f"/api/chat/groups/{gid}/messages/{m1['seq']}", headers=T("teacher1"))
     assert "pinned" not in mongo.db().groups.find_one({"_id": gid})
-    # polls: admins only by default; options checked; votes; multi; retract; close
+    # polls: everyone who can post by default (Firebase "admins" limits it); options checked; votes; multi; retract; close
+    _cfg.set_for_tests({"messages": {"polls": "admins"}})
     bad = c.post(f"/api/chat/groups/{gid}/polls", headers=T("stu1"), json={"clientId": "pl-s", "question": "Q?", "options": ["a", "b"]})
     assert bad.status_code == 403 and bad.get_json()["error"] == "polls_off", bad.get_json()
+    _cfg.set_for_tests({})
     for body in [{"question": "", "options": ["a", "b"]}, {"question": "Q", "options": ["a"]},
                  {"question": "Q", "options": ["a", "A"]}, {"question": "Q", "options": [str(i) for i in range(11)]}]:
         rr = c.post(f"/api/chat/groups/{gid}/polls", headers=T("teacher1"), json={"clientId": "pl-bad", **body})

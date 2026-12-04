@@ -95,8 +95,8 @@ DEFAULTS: dict[str, Any] = {
         "rulesNote": None,
         # Group admins pin one message to the top of a chat.
         "pins": True,
-        # Who may create polls: "admins" (group admins), "everyone", or "off".
-        "polls": "admins",
+        # Who may create polls: "everyone" (students too, where they can post), "admins", or "off".
+        "polls": "everyone",
         # Teachers schedule a message to go out later, up to scheduleMaxDays ahead.
         "schedule": True,
         "scheduleMaxDays": 30,
@@ -300,8 +300,8 @@ def pins_on() -> bool:
 
 
 def polls_mode() -> str:
-    v = str(get()["messages"].get("polls") or "admins").strip().lower()
-    return v if v in ("admins", "everyone", "off") else "admins"
+    v = str(get()["messages"].get("polls") or "everyone").strip().lower()
+    return v if v in ("admins", "everyone", "off") else "everyone"
 
 
 def schedule_on() -> bool:
