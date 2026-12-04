@@ -52,9 +52,17 @@ _QUEUE_MAX = 2000           # beyond this the oldest wait is dropped (they alrea
 BLOCK_TYPES = ("sexual", "abuse", "bullying", "hate", "promo")
 
 PROMPT = """You check chat messages from Indian students (age 13-19) in JEE/NEET coaching groups.
-Messages are English, Hindi, or Hinglish (Hindi in English letters), sometimes disguised with
-symbols, numbers, spaces or odd spellings to get past a word filter (m@d@rch0d, b h o s d i, ch*tiya,
-f.u.c.k, l0da, "teri m@@ ki") or with emoji (🖕, 🍆💦, 🍑😏, 👉👌). Read through the disguise.
+Messages are English, Hindi, or Hinglish (Hindi in English letters), sometimes disguised to get past
+a word filter. Read through every disguise, alone or mixed:
+- symbols, numbers, spaces, dots: m@d@rch0d, b h o s d i, ch*tiya, f.u.c.k, l0da, "teri m@@ ki"
+- look-alike letters from other alphabets or fancy fonts: fцck, сhutiya, 𝐟𝐮𝐜𝐤, ⓒⓗⓤⓣ
+- words split, joined or cut: "fu ck", "madar chod", "tmkc", "bhn ki", "teri maa ka", first letters only (bc, mc, bkl)
+- vowels dropped or letters swapped: mdrchd, bhnchd, "chtya", "fcuk", backwards ("ayituhc")
+- sound-alike or made-up spellings and puns ("bhen k lode"), a gaali built from harmless-looking
+  words placed together, or the first letters of the words spelling one out
+- euphemisms and emoji (🖕, 🍆💦, 🍑😏, 👉👌, "send pics", "come on video call alone")
+- contact details written to dodge a filter: "google dot com", "nine eight seven…", "insta pe add karo",
+  "@handle on insta", "my wp", digits split by symbols
 Ordinary emoji are fine: 💀 (= dying of laughter), 😂, 😭, 🙏, 🔥, 🥵 (= hot/tired), 🍑 or 🍆 alone.
 
 Flag a message only when it clearly is one of:

@@ -72,7 +72,29 @@ DEFAULT_RULES = {
     "useAiModeration": True,
 }
 
-_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "9": "g",
+                       "@": "a", "$": "s", "!": "i", "|": "i", "(": "c", "+": "t", "€": "e", "£": "l"})
+
+# Letters from other alphabets that look like Latin ones ("fцck", "сhutiya" with a Cyrillic с,
+# Greek "ρorn"): read as the Latin letter they imitate. Fancy fonts (𝐟𝐮𝐜𝐤, ⓕⓤⓒⓚ, ｆｕｃｋ) are
+# undone by NFKC before this.
+_CONFUSABLE = str.maketrans({
+    # Cyrillic
+    "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c",
+    "т": "t", "у": "y", "х": "x", "ѕ": "s", "і": "i", "ї": "i", "ј": "j", "ԁ": "d", "ӏ": "l", "ц": "u",
+    "ч": "ch", "ш": "w", "щ": "w", "п": "n", "л": "l", "г": "r", "д": "d", "з": "3", "и": "u", "й": "u",
+    "А": "a", "В": "b", "Е": "e", "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p", "С": "c", "Т": "t",
+    "У": "y", "Х": "x", "Ѕ": "s", "І": "i", "Ј": "j",
+    # Greek
+    "α": "a", "β": "b", "γ": "y", "ε": "e", "η": "n", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "ω": "w", "μ": "u", "ς": "s", "σ": "o",
+    "Α": "a", "Β": "b", "Ε": "e", "Η": "h", "Ι": "i", "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o", "Ρ": "p",
+    "Τ": "t", "Υ": "y", "Χ": "x", "Ζ": "z",
+    # Latin look-alikes NFKD leaves alone
+    "ı": "i", "ł": "l", "ø": "o", "ß": "ss", "æ": "ae", "ð": "d", "þ": "p", "¡": "i", "µ": "u", "ƒ": "f",
+})
+
+_VOWELS = set("aeiouy")
 _URL = re.compile(
     r"(https?://|www\.|t\.me/|wa\.me/|chat\.whatsapp"
     r"|\b[a-z0-9-]+\.(com|in|net|org|io|me|app|link|ly|co|xyz|us|gg|edu|gov|ai|tv|to|cc|info|biz|live|site|online|page|dev|club|tech|store)\b"
@@ -85,6 +107,30 @@ _INVITE_LINK = re.compile(
     r"(chat\.whatsapp\.com|whatsapp\.com/channel|wa\.me/|t\.me/|telegram\.(me|dog)/|discord\.(gg|com/invite)"
     r"|instagram\.com|instagr\.am|snapchat\.com|join\.skype\.com)", re.I)
 _INVITE = re.compile(r"\b(whatsapp|telegram|insta(gram)?|snapchat|discord)\s*(group|grp|channel|id|link|pe|par|me)\b", re.I)
+# The same, read on the cleaned-up text ("w h a t s a p p", "whatsap", "insta pe add karo",
+# "dm me on ig", "add me on snap"): the app names, how they are misspelt, and the words around them.
+_APPS = (r"(?:wh?ats?\s?a+p+|wh?ts?a?p+|wtsp|wp|telegr?a?m|tele\s?gram|tg|insta(?:gram)?|ig|snap(?:chat)?"
+         r"|discord|dc)")
+_INVITE_LOOSE = re.compile(
+    r"\b" + _APPS + r"\s*(?:group|grp|channel|chnl|id|link|pe|pr|par|me|number|num|no|handle|username|user|account|acc"
+    r"|add|dm|msg|message|kar|karo|krdo|kardo|join|follow|aaja|aao)\b"
+    r"|\b(?:add|dm|msg|message|text|ping|follow|join|contact|connect|baat)\s*(?:me|karo|kar|kr|krna|karna)?\s*"
+    r"(?:on|pe|par|pr|in)\s*" + _APPS + r"\b"
+    r"|\b(?:my|mera|meri|apna|apni)\s*" + _APPS + r"\b", re.I)
+_HANDLE = re.compile(r"(?<![\w.])@[a-z0-9_.]{3,30}\b", re.I)
+_APP_WORD = re.compile(r"\b" + _APPS + r"\b", re.I)
+
+# Number words, so "nine eight seven six…" / "nau aath saat…" read as a phone number too.
+_NUMBER_WORDS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+    "seven": "7", "eight": "8", "nine": "9",
+    "shunya": "0", "ek": "1", "do": "2", "teen": "3", "char": "4", "chaar": "4", "paanch": "5", "panch": "5",
+    "chhe": "6", "chhah": "6", "che": "6", "saat": "7", "sat": "7", "aath": "8", "aat": "8", "nau": "9", "no": "9",
+}
+# A phone number with its digits split by dots, stars, slashes, emoji… ("98.765.432.10", "98*76*54*32*10").
+_PHONE_LOOSE = re.compile(r"(?<!\d)(?:\+?\s?9\s?1[\s.\-_*/|:]{0,2})?[6-9](?:[\s.\-_*/|:~]{0,2}\d){9}(?!\d)")
+# Before a domain ending people write with a space or a word in place of the dot: "google . com".
+_STRONG_TLD = r"(?:com|net|org|io|xyz|ly|gg|info|biz|site|online|store|tk|ml|ga|cf|icu|top|shop|club)"
 
 AI_BLOCK = ("harassment", "harassment/threatening", "hate", "hate/threatening", "sexual", "sexual/minors", "illicit")
 AI_ALERT = ("self-harm", "self-harm/intent", "self-harm/instructions")
@@ -153,7 +199,7 @@ def _masked_hit(text: str, terms: list[str]) -> bool:
     """"f*ck", "ch#tiya", "b**ch": a word with a few letters hidden behind symbols still counts."""
     singles = [normalize(t) for t in terms if " " not in t.strip()]
     singles = [t for t in singles if len(t) >= 4]
-    for token in re.findall(r"[a-z0-9@$!" + re.escape(_MASK) + r"]{4,}", text.lower()):
+    for token in re.findall(r"[a-z0-9@$!" + re.escape(_MASK) + r"]{4,}", _fold(text)):
         letters = sum(ch.isalpha() for ch in token)
         if letters < 2:
             continue
@@ -168,8 +214,16 @@ def _masked_hit(text: str, terms: list[str]) -> bool:
     return False
 
 
+def _fold(text: str) -> str:
+    """Plain lowercase Latin: fancy fonts, full-width and circled letters (NFKC), look-alike letters
+    from other alphabets, accents, and invisible characters (zero-width spaces, soft hyphens) off.
+    Devanagari is dropped here; it has its own check."""
+    t = unicodedata.normalize("NFKC", text or "").translate(_CONFUSABLE)
+    return unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
+
+
 def normalize(text: str) -> str:
-    t = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    t = _fold(text)
     t = t.translate(_LEET)
     t = re.sub(r"(.)\1{2,}", r"\1\1", t)          # "fuuuuck" -> "fuuck"
     t = re.sub(r"[^a-z0-9'\s]", " ", t)
@@ -179,6 +233,94 @@ def normalize(text: str) -> str:
 def _collapse(t: str) -> str:
     """Every repeated letter once: "fuuuck" and "fuck" compare equal."""
     return re.sub(r"(.)\1+", r"\1", t)
+
+
+def _skeleton(t: str) -> str:
+    """Consonants only, h dropped, repeats once: "madarchod", "maderchod", "mdrchd" are all "mdrcd"."""
+    return _collapse("".join(ch for ch in t if ch.isalpha() and ch not in _VOWELS and ch != "h"))
+
+
+def _single_terms(terms: list[str], min_len: int) -> list[str]:
+    out = []
+    for t in terms:
+        n = normalize(t)
+        if n and " " not in n and len(n) >= min_len:
+            out.append(n)
+    return out
+
+
+def _tricks_hit(tokens: list[str], terms: list[str]) -> bool:
+    """What people do to a word to get it past a list, on whole words only (so "therapist" never
+    reads as "rapist", "point g and h" never as a slur):
+    - split into pieces: "fu ck", "madar chod", "chu tiya" (2-4 pieces of 2+ letters each);
+    - vowels dropped: "mdrchd", "bhnchd", "fckng" (a word with at most one vowel whose consonants
+      match a listed word of 6+ letters);
+    - written backwards: "aytihc", "kcuf" (listed words of 4+ letters)."""
+    singles = _single_terms(terms, 4)
+    if not singles or not tokens:
+        return False
+    exact = set(singles) | {_collapse(t) for t in singles}
+    skeletons = {_skeleton(t) for t in singles if len(t) >= 6 and len(_skeleton(t)) >= 4}
+    for i, tok in enumerate(tokens):
+        word = re.sub(r"[^a-z]", "", tok)
+        if len(word) >= 4:
+            if word[::-1] in exact or _collapse(word[::-1]) in exact:
+                return True
+            if sum(ch in _VOWELS for ch in word) <= 1 and _skeleton(word) in skeletons:
+                return True
+        pieces = []
+        for nxt in tokens[i:i + 4]:
+            piece = re.sub(r"[^a-z]", "", nxt)
+            if len(piece) < 2:
+                break
+            pieces.append(piece)
+            if len(pieces) >= 2:
+                joined = "".join(pieces)
+                if joined in exact or _collapse(joined) in exact:
+                    return True
+                if sum(ch in _VOWELS for ch in joined) <= 1 and _skeleton(joined) in skeletons:
+                    return True
+    return False
+
+
+def _link_view(text: str) -> str:
+    """The text with written-out dots put back: "google dot com", "google (dot) com", "google . com",
+    "g o o g l e . c o m", "t . me / abc", "insta [.] com" all read as an address."""
+    t = _fold((text or "").replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".").replace("\u00b7", "."))
+    t = re.sub(r"\s*[(\[{<]\s*(?:dot|\.)\s*[)\]}>]\s*", ".", t)
+    t = re.sub(r"\s+(?:dot|d0t|daat|point)\s+", ".", t)
+    t = re.sub(r"\s*[(\[{<]\s*(?:slash|/)\s*[)\]}>]\s*|\s+slash\s+", "/", t)
+    t = re.sub(r"\b(\w) (?=\w\b)", r"\1", t)                       # "g o o g l e" -> "google"
+    t = re.sub(r"(?<=[a-z])\s*\.\s*(?=" + _STRONG_TLD + r"\b)", ".", t)  # "google . com" -> "google.com"
+    t = re.sub(r"\b(wa|t|www)\s*\.\s*(?=me\b|[a-z0-9-]+\.)", r"\1.", t)  # "wa . me", "www . site.in"
+    t = re.sub(r"(\.(?:me|com|in|ly|gg))\s*/\s*", r"\1/", t)            # "t.me / abc"
+    return t
+
+
+def _url_hit(text: str) -> bool:
+    return bool(_URL.search(text or "") or _URL.search(_link_view(text)))
+
+
+def _invite_hit(text: str, norm: str, squeezed: str) -> bool:
+    lv = _link_view(text)
+    if _INVITE_LINK.search(text) or _INVITE_LINK.search(lv):
+        return True
+    if _INVITE.search(text) or _INVITE_LOOSE.search(norm) or _INVITE_LOOSE.search(squeezed):
+        return True
+    # "@rahul_09 on insta", "insta: @rahul_09"
+    return bool(_HANDLE.search(_fold(text)) and (_APP_WORD.search(norm) or _APP_WORD.search(squeezed)))
+
+
+def _phone_hit(text: str) -> bool:
+    if _PHONE.search(text):
+        return True
+    folded = _fold(text)
+    if _PHONE_LOOSE.search(folded):
+        return True
+    # Spelt out: ten number words in a row ("nine eight seven …", "nau aath saat …").
+    words = re.findall(r"[a-z]+|\d", folded)
+    digits = "".join(_NUMBER_WORDS.get(w, w if w.isdigit() else " ") for w in words)
+    return bool(re.search(r"[6-9]\d{9}", digits.replace(" ", "|")))
 
 
 def _has_term(norm: str, squeezed: str, term: str) -> bool:
@@ -237,7 +379,7 @@ def is_explicit(reasons) -> bool:
 
 
 def has_link(text: str) -> bool:
-    return bool(_URL.search(text or ""))
+    return _url_hit(text)
 
 
 def check(text: str, *, is_staff: bool, ai: bool = True, can_link: Optional[bool] = None) -> Verdict:
@@ -246,29 +388,33 @@ def check(text: str, *, is_staff: bool, ai: bool = True, can_link: Optional[bool
     r = rules()
     norm = normalize(text)
     squeezed = re.sub(r"\b(\w) (?=\w\b)", r"\1", norm)
+    tokens = norm.split()
     reasons: list[str] = []
 
     deva = _deva(text)
-    if any(_has_term(norm, squeezed, w) for w in r.get("bannedWords", [])) \
+    deva_tight = re.sub(r"[\s\u200b-\u200f\u2060\ufeff.*_\-]", "", deva)   # "म ा द र च ो द", "मा.दर.चो.द"
+    banned = r.get("bannedWords", [])
+    if any(_has_term(norm, squeezed, w) for w in banned) \
             or any(_deva(w) in deva for w in r.get("bannedWordsHindi", []) if w) \
-            or _masked_hit(text, r.get("bannedWords", [])):
+            or any(len(t) >= 4 and t in deva_tight for t in (_deva(w).replace(" ", "") for w in r.get("bannedWordsHindi", []) if w)) \
+            or _masked_hit(text, banned) \
+            or _tricks_hit(tokens, banned):
         reasons.append("abusive")
     if emoji_hit(text):
         reasons.append("emoji")
     admins_only = r.get("linksFor", "everyone") == "admins"
-    if admins_only and is_staff and can_link is False and _URL.search(text):
+    if admins_only and is_staff and can_link is False and _url_hit(text):
         reasons.append("link_admin")                   # a teacher who isn't an admin
     if not is_staff:
-        if any(_has_term(norm, squeezed, c) for c in r.get("competitors", [])):
+        competitors = r.get("competitors", [])
+        if any(_has_term(norm, squeezed, c) for c in competitors) or _tricks_hit(tokens, competitors):
             reasons.append("competitor")
-        if admins_only and r.get("blockLinksForStudents", True) and _URL.search(text):
+        if admins_only and r.get("blockLinksForStudents", True) and _url_hit(text):
             reasons.append("link")
-        if _INVITE_LINK.search(text):
+        if _invite_hit(text, norm, squeezed):
             reasons.append("invite")
-        if r.get("blockPhonesForStudents", True) and _PHONE.search(text):
+        if r.get("blockPhonesForStudents", True) and _phone_hit(text):
             reasons.append("phone")
-        if _INVITE.search(text):
-            reasons.append("invite")
 
     # Self-harm is never blocked: the message goes through and the group's admins are told.
     alert = any((p in norm) if p.isascii() else (_deva(p) in deva) for p in r.get("selfHarmPhrases", []))

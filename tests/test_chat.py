@@ -829,6 +829,26 @@ for fine in ("chod do yaar, kal karte hain", "आज का होमवर्�
              "visible to the naked eye", "Gandhi ji was born in 1869", "integration by parts", "bcc lattice and fcc",
              "Mahatma Gandhi", "class at 5", "the cocktail party effect"):
     assert not _blocked(fine), fine
+# tricks to get past the list: look-alike letters, fancy fonts, split / vowel-less / backwards words,
+# disguised phone numbers and invites (students)
+for bad in ("fцck you", "сhutiya", "𝐟𝐮𝐜𝐤 off", "ⓒⓗⓤⓣⓘⓨⓐ", "ｆｕｃｋ", "fu ck you", "madar chod", "chu tiya hai", "mdrchd",
+            "bhnchd sala", "ayituhc", "kcuf off", "f\u200bu\u200bc\u200bk", "m@d@rch0d", "fcking idiot", "मा दर चो द",
+            "call 98.765.432.10", "98*76*54*32*10", "nine eight seven six five four three two one zero",
+            "nau aath saat chhe paanch char teen do ek shunya", "insta pe add karo", "dm me on ig", "add me on snap",
+            "@rahul_09 on insta", "w h a t s a p p group", "mera whatsapp number lo", "t . me/freenotes", "join phy sics wallah"):
+    assert _blocked(bad), bad
+for fine in ("therapist said rest", "point g and h are collinear", "He bounced back", "answers: 1 2 3 4", "speed 9.8 m/s2",
+             "Done. Come tomorrow", "ok. In class now", "the snap was loud", "Q no 7 doubt", "Score was 98 out of 100",
+             "answer is 6, 7, 8 and 9", "pg 98 to 120", "IG nobel prize", "sc st reservation in polity", "we use g and h as constants"):
+    assert not _blocked(fine), fine
+_cfg.set_for_tests({"moderation": {"links": "admins"}})
+moderation._rules_cache = (0.0, moderation.DEFAULT_RULES)
+for bad in ("join google dot com", "visit notes (dot) com", "g o o g l e . c o m", "site . xyz/abc", "www . site . in", "notes。com"):
+    assert _blocked(bad), bad
+for fine in ("Done. Come tomorrow", "I got 9.5 marks", "Chapter 9 . com pounds", "dot product of vectors", "the point is valid"):
+    assert not _blocked(fine), fine
+_cfg.set_for_tests({"moderation": {"links": "everyone"}})
+moderation._rules_cache = (0.0, moderation.DEFAULT_RULES)
 moderation._rules_cache = (0.0, moderation.DEFAULT_RULES)
 _cfg.set_for_tests({"moderation": {"extraWords": ["ullu"], "allowWords": ["harami"]}})
 moderation._rules_cache = (0.0, moderation.DEFAULT_RULES)
