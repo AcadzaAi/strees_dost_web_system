@@ -285,7 +285,25 @@ def message_out(m: dict, avatars: Optional[dict] = None) -> dict:
         "mentions": [] if deleted else [{"userId": x.get("u", ""), "name": x.get("n", "")} for x in m.get("mentions") or []],
         "mentionAll": bool(m.get("mentionAll")) and not deleted,
         "poll": None if deleted else poll_out(m),
+        "doubt": None if deleted else doubt_out(m),
+        "kudos": None if deleted else kudos_out(m),
+        # Daily-goal streak (days in a row the student kept their study goal), as the phone reports it.
+        "streak": study_streak(m["senderId"]) if role == "student" else 0,
     }
+
+
+def doubt_out(m: dict) -> Optional[dict]:
+    d = m.get("doubt")
+    if not isinstance(d, dict) or d.get("s") not in ("open", "solved"):
+        return None
+    return {"status": d["s"], "by": d.get("by", ""), "byName": d.get("byName", ""), "at": int(d.get("at") or 0)}
+
+
+def kudos_out(m: dict) -> Optional[dict]:
+    k = m.get("kudos")
+    if not isinstance(k, dict) or not k.get("u"):
+        return None
+    return {"by": k["u"], "name": k.get("n", ""), "at": int(k.get("at") or 0)}
 
 
 def poll_out(m: dict) -> Optional[dict]:
@@ -519,6 +537,8 @@ def group_out(g: dict, member: Optional[dict] = None, viewer: Optional[str] = No
         "requestCount": int(g.get("pendingRequests") or 0) if m.get("role") == "admin" else 0,
         "updatedAt": int((g.get("lastMessage") or {}).get("createdAt") or g.get("createdAt") or 0),
         "pinned": _pinned_out(g),
+        "slowSeconds": int(g.get("slowSeconds") or 0),
+        "examUntil": int(g.get("examUntil") or 0) if int(g.get("examUntil") or 0) > now_ms() else 0,
         "peer": None,
     }
     if g.get("type") == "direct" and viewer:
@@ -526,7 +546,8 @@ def group_out(g: dict, member: Optional[dict] = None, viewer: Optional[str] = No
         if other:
             av = _avatars([other["userId"]]).get(other["userId"])
             out["peer"] = {"id": other["userId"], "name": other.get("name") or "", "role": other.get("role", "student"),
-                           "rollNo": other.get("rollNo"), "avatar": avatar_of(other.get("role"), av)}
+                           "rollNo": other.get("rollNo"), "avatar": avatar_of(other.get("role"), av),
+                           "status": status_of(other["userId"])}
             out["title"] = other.get("name") or "Chat"
     return out
 
@@ -776,6 +797,8 @@ def _can_post(g: dict, member: Optional[dict]) -> bool:
         return False
     if g.get("type") == "announcement":
         return member.get("role") == "admin"
+    if int(g.get("examUntil") or 0) > now_ms() and member.get("role") != "admin":
+        return False                               # exam mode: only admins write until it ends
     return True
 
 
@@ -874,6 +897,10 @@ def _strike(user: ChatUser, group_id: str, reasons) -> None:
         minutes = int((chatconfig.get().get("moderation") or {}).get("muteMinutes", 20))
     except (TypeError, ValueError):
         minutes = 20
+    # Too many warnings in a short time: the pause is much longer (the strike meter shows the count).
+    limit, window_days, long_hours = chatconfig.strike_rules()
+    if minutes > 0 and limit > 0 and strike_count(user.id, window_days) >= limit:
+        minutes = max(minutes, long_hours * 60)
     if minutes <= 0:
         return
     until = t + minutes * 60_000
@@ -928,7 +955,18 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
     if not _can_post(g, member):
         if (member.get("restrictedUntil") or 0) > now_ms():
             raise ChatError("restricted", "A teacher has paused your messages in this group for a while.", 403)
+        if int(g.get("examUntil") or 0) > now_ms() and g.get("type") != "announcement":
+            raise ChatError("exam_mode", "Exam mode is on: only admins can send messages until it ends.", 403)
         raise ChatError("read_only", "Only admins can send messages in this group.", 403)
+    student = member.get("role", "student") == "student" and not user.is_staff
+    if student and chatconfig.in_quiet_hours():
+        q = chatconfig.quiet_hours()
+        raise ChatError("quiet_hours", f"Quiet hours: students can send messages again at {q['to']}.", 403)
+    slow = int(g.get("slowSeconds") or 0)
+    if student and slow > 0:
+        wait = int((int(member.get("lastPostAt") or 0) + slow * 1000 - now_ms() + 999) // 1000)
+        if wait > 0:
+            raise ChatError("slow_mode", f"Slow mode is on: you can send again in {wait}s.", 429)
     if not _rate_ok(user.id):
         raise ChatError("slow_down", "You're sending messages too fast.", 429)
     if poll and not _can_make_poll(user, g, member):
@@ -976,6 +1014,10 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
     if poll:
         doc["poll"] = {"question": poll["question"], "options": poll["options"], "multi": poll["multi"],
                        "votes": {}, "closed": False}
+    # (A chat-activity streak was here; the 🔥 now shows the daily-goal streak, see study_streak.)
+    # streak_now = _next_streak(member) if student and g.get("type") != "direct" else 0
+    # if streak_now >= STREAK_SHOW_FROM:
+    #     doc["streak"] = streak_now
     if attached:
         doc["media"] = attached
         # Counts towards today's limit and the storage total.
@@ -1019,13 +1061,20 @@ def send_message(user: ChatUser, group_id: str, client_id: str, text: str,
             preview = (media.label(attached) + (" " + text if text else "")) if attached else _push_text(doc)
             last = {"seq": seq, "text": preview[:160], "senderName": shown, "senderId": user.id, "createdAt": doc["createdAt"]}
             db().groups.update_one({"_id": group_id}, {"$set": {"lastMessage": last}})
-            db().members.update_one({"_id": member["_id"]}, {"$max": {"lastReadSeq": seq, "lastDeliveredSeq": seq}})
+            db().members.update_one({"_id": member["_id"]}, {"$max": {"lastReadSeq": seq, "lastDeliveredSeq": seq},
+                                                             "$set": {"lastPostAt": doc["createdAt"]}})
             if verdict.alert:
                 db().moderation.insert_one({"kind": "alert", "groupId": group_id, "userId": user.id, "name": user.name,
                                             "text": text, "reasons": ["self-harm"], "createdAt": now_ms(), "seq": seq})
                 _alert_admins(g, user, shown)
         except Exception:  # noqa: BLE001
             log.exception("chat: after-send bookkeeping failed for %s", doc["_id"])
+        # A teacher's reply to an open doubt marks it solved.
+        if is_staff and reply_doc and (reply_doc.get("doubt") or {}).get("s") == "open" and reply_doc.get("senderId") != user.id:
+            try:
+                set_doubt(user, group_id, int(reply_doc["seq"]), "solved")
+            except Exception:  # noqa: BLE001
+                log.exception("chat: auto-solve failed for %s", doc["_id"])
         if text and not is_staff:
             try:
                 ai_review.submit(screened, _on_ai_verdict(user, g, doc, already_alerted=verdict.alert))
@@ -1241,6 +1290,7 @@ def _notify(g: dict, doc: dict) -> None:
     direct = g.get("type") == "direct"
     # A direct message shows the sender's real name (the teacher knows who wrote).
     title = doc["senderName"] if direct else g.get("title", "")
+    preview = _push_text(doc) if chatconfig.notification_preview() else "New message"
     data = {
         "type": "chat_message",
         "groupId": g["_id"],
@@ -1253,16 +1303,16 @@ def _notify(g: dict, doc: dict) -> None:
         "senderLabel": "" if direct else label,
         "senderAvatar": doc.get("senderAvatar") or "",
         "senderRole": doc.get("senderRole") or "student",
-        "text": _push_text(doc)[:300],
+        "text": preview[:300],
         "createdAt": str(doc["createdAt"]),
         "title": title,
-        "body": _push_text(doc)[:200] if direct else f"{shown}: {_push_text(doc)[:200]}",
+        "body": preview[:200] if direct else f"{shown}: {preview[:200]}",
     }
     if recipients:
         push.send_to_users(recipients, data)
     if mentioned:
         push.send_to_users(mentioned, {**data, "mentioned": "1",
-                                       "body": f"{shown} mentioned you: {_push_text(doc)[:180]}"})
+                                       "body": f"{shown} mentioned you: {preview[:180]}"})
 
 
 # ── reading ──────────────────────────────────────────────────────────────────────────────────
@@ -1703,16 +1753,303 @@ def reactions_since(user: ChatUser, group_id: str, since: int) -> dict:
     """Reactions that changed after `since` (ms), for a phone that was offline when they came."""
     membership(group_id, user.id)
     docs = list(db().messages.find({"groupId": group_id, "reactedAt": {"$gt": int(since or 0)}},
-                                   projection={"seq": 1, "reactions": 1, "reactedAt": 1, "deletedAt": 1, "poll": 1})
+                                   projection={"seq": 1, "reactions": 1, "reactedAt": 1, "deletedAt": 1, "poll": 1,
+                                               "doubt": 1, "kudos": 1})
                 .sort("reactedAt", 1).limit(300))
     items = []
     for d in docs:
         item = {"seq": d["seq"], "reactions": [] if d.get("deletedAt") else reactions_out(d)}
         if d.get("poll"):                          # votes ride along with reactions
             item["poll"] = None if d.get("deletedAt") else poll_out(d)
+        if "doubt" in d or "kudos" in d:           # so do doubt marks and kudos
+            item["doubt"] = None if d.get("deletedAt") else doubt_out(d)
+            item["kudos"] = None if d.get("deletedAt") else kudos_out(d)
         items.append(item)
     until = max([int(d["reactedAt"]) for d in docs], default=int(since or 0))
     return {"items": items, "until": until, "more": len(docs) == 300}
+
+
+# ── streaks, status, doubts, kudos ───────────────────────────────────────────────────────────
+
+STREAK_SHOW_FROM = 3                               # 🔥 shows from 3 days in a row
+SLOW_CHOICES = (0, 10, 30, 60, 300, 900)
+EXAM_MAX_HOURS = 12
+
+
+def _ist_day(offset_days: int = 0) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5.5 * 3600 + offset_days * 86400))
+
+
+def _next_streak(member: dict) -> int:
+    """Days in a row this student has written in this group, counting today."""
+    day, n = member.get("streakDay"), int(member.get("streak") or 0)
+    if day == _ist_day():
+        return max(n, 1)
+    if day == _ist_day(-1):
+        return n + 1
+    return 1
+
+
+def _span(seconds: int) -> str:
+    if seconds % 60 == 0:
+        m = seconds // 60
+        return f"{m} minute{'s' if m != 1 else ''}"
+    return f"{seconds} seconds"
+
+
+# ── daily-goal streak and what the student is doing (both reported by the phone) ──
+
+_study_cache: dict[str, tuple[int, str]] = {}      # user id -> (streak, the last day it was kept)
+
+
+def set_study_streak(user: ChatUser, streak, last_day) -> int:
+    """The phone keeps the daily goal; it tells us the streak and the last day that kept it."""
+    try:
+        n = max(0, min(int(streak or 0), 3650))
+    except (TypeError, ValueError):
+        n = 0
+    day = str(last_day or "")[:10]
+    if n and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ChatError("bad_day", "lastDay must be yyyy-mm-dd.")
+    db().users.update_one({"_id": user.id}, {"$set": {"studyStreak": n, "studyDay": day, "studyAt": now_ms()}}, upsert=True)
+    _study_cache[user.id] = (n, day)
+    return study_streak(user.id)
+
+
+def study_streak(user_id: str) -> int:
+    """Days in a row the student kept their daily goal, if it's still alive (kept today or yesterday)."""
+    if not user_id or user_id == "system":
+        return 0
+    got = _study_cache.get(user_id)
+    if got is None:
+        u = db().users.find_one({"_id": user_id}, projection={"studyStreak": 1, "studyDay": 1}) or {}
+        got = (int(u.get("studyStreak") or 0), str(u.get("studyDay") or ""))
+        _study_cache[user_id] = got
+    n, day = got
+    return n if n > 0 and day in (_ist_day(), _ist_day(-1)) else 0
+
+
+ACTIVITY_STATES = ("test", "study", "away")
+ACTIVITY_FRESH_MS = 12 * 60_000                    # the phone says it again every few minutes while open
+
+
+def set_activity(user: ChatUser, state: str) -> str:
+    """What the student is doing in the app right now: in a test, studying, or away (app closed)."""
+    state = str(state or "").strip().lower()
+    if state not in ACTIVITY_STATES:
+        raise ChatError("bad_state", "Unknown state.")
+    db().users.update_one({"_id": user.id}, {"$set": {"activity": {"s": state, "at": now_ms()}}}, upsert=True)
+    return state
+
+
+def group_activity(user: ChatUser, group_id: str) -> dict[str, str]:
+    """Students of the group and what they're doing: "test", "study" or "offline" (also for no news lately)."""
+    membership(group_id, user.id)
+    ids = [m["userId"] for m in db().members.find({"groupId": group_id, "removed": {"$ne": True}, "role": "student"},
+                                                  projection={"userId": 1}).limit(2000)]
+    out: dict[str, str] = {}
+    fresh_after = now_ms() - ACTIVITY_FRESH_MS
+    for u in db().users.find({"_id": {"$in": ids}}, projection={"activity": 1}):
+        a = u.get("activity") or {}
+        s = a.get("s")
+        out[u["_id"]] = s if s in ("test", "study") and int(a.get("at") or 0) > fresh_after else "offline"
+    for uid in ids:
+        out.setdefault(uid, "offline")
+    return out
+
+
+def strike_count(user_id: str, days: int) -> int:
+    since = now_ms() - days * 86_400_000
+    u = db().users.find_one({"_id": user_id}, projection={"strikes": 1}) or {}
+    return sum(1 for t in u.get("strikes") or [] if isinstance(t, (int, float)) and t >= since)
+
+
+STATUS_MAX = 60
+
+
+def status_of(user_id: str) -> str:
+    u = db().users.find_one({"_id": user_id}, projection={"status": 1}) or {}
+    return str(u.get("status") or "")
+
+
+def set_status(user: ChatUser, text: str) -> str:
+    """A short line about me ("Revising Limits 📚"), shown in my private chats. Checked like a message."""
+    text = " ".join(str(text or "").split())[:STATUS_MAX]
+    if text:
+        v = moderation.check(text, is_staff=user.is_staff, ai=False, can_link=False)
+        if not v.allowed:
+            raise ChatError("blocked", v.message, 422)
+    db().users.update_one({"_id": user.id}, {"$set": {"status": text}}, upsert=True)
+    return text
+
+
+def _meta_changed(group_id: str, msg: dict, at: int) -> dict:
+    payload = {"groupId": group_id, "seq": int(msg["seq"]), "doubt": doubt_out(msg), "kudos": kudos_out(msg), "reactedAt": at}
+    _emit("message_meta", payload, group_room(group_id))
+    return payload
+
+
+def set_doubt(user: ChatUser, group_id: str, seq: int, state: str) -> dict:
+    """Students tag their own message as a doubt (or untag it). Teachers and admins mark a doubt
+    solved, or open again. Everyone sees the tag at once."""
+    member = membership(group_id, user.id)
+    msg = db().messages.find_one({"groupId": group_id, "seq": int(seq)})
+    if not msg or msg.get("type") == "system" or msg.get("deletedAt") or msg.get("poll"):
+        raise ChatError("no_message", "That message is gone.", 404)
+    staff = member.get("role") in STAFF_MEMBER_ROLES or user.is_staff
+    mine = msg["senderId"] == user.id
+    current = (msg.get("doubt") or {}).get("s")
+    if state not in ("open", "solved", "none"):
+        raise ChatError("bad_doubt", "That isn't a doubt state.")
+    if state == "solved" and not staff:
+        raise ChatError("forbidden", "Only teachers can mark a doubt solved.", 403)
+    if state in ("open", "none") and not (mine or (staff and current)):
+        raise ChatError("forbidden", "You can only tag your own messages as doubts.", 403)
+    at = now_ms()
+    if state == "none":
+        change = {"$unset": {"doubt": ""}, "$set": {"reactedAt": at}}
+    else:
+        who = display_name(member.get("role", "student"), member.get("name") or user.name, member.get("rollNo"))
+        change = {"$set": {"doubt": {"s": state, "by": user.id if state == "solved" else "",
+                                     "byName": who if state == "solved" else "", "at": at}, "reactedAt": at}}
+    fresh = db().messages.find_one_and_update({"_id": msg["_id"]}, change, return_document=ReturnDocument.AFTER)
+    if state == "solved" and current != "solved" and not mine:
+        _background(lambda: _tell_author(group_id, fresh, "doubt_solved", f"Your doubt was marked solved \u2705"))
+    return _meta_changed(group_id, fresh, at)
+
+
+def seen_count(user: ChatUser, group_id: str, seq: int) -> dict:
+    """How many of the others in the chat have read up to [seq] ("Seen by 12 of 40")."""
+    membership(group_id, user.id)
+    base = {"groupId": group_id, "removed": {"$ne": True}, "userId": {"$ne": user.id}}
+    total = db().members.count_documents(base)
+    seen = db().members.count_documents({**base, "lastReadSeq": {"$gte": int(seq)}})
+    return {"seq": int(seq), "seen": seen, "total": total}
+
+
+def list_doubts(user: ChatUser, group_id: str, status: str = "open") -> list[dict]:
+    """A group's doubts, newest first (teachers see everyone's, students their own)."""
+    member = membership(group_id, user.id)
+    q: dict = {"groupId": group_id, "doubt.s": status if status in ("open", "solved") else "open", "deletedAt": {"$exists": False}}
+    if not (member.get("role") in STAFF_MEMBER_ROLES or user.is_staff):
+        q["senderId"] = user.id
+    out = []
+    for m in db().messages.find(q).sort("seq", -1).limit(100):
+        out.append({"seq": m["seq"], "text": _push_text(m)[:200], "createdAt": m["createdAt"],
+                    "senderName": display_name(m.get("senderRole", "student"), m.get("senderName", ""), m.get("rollNo"))})
+    return out
+
+
+def give_kudos(user: ChatUser, group_id: str, seq: int, on: bool = True) -> dict:
+    """Teachers give a student's message a ⭐ (once per message); the student is told."""
+    g = group_or_404(group_id)
+    member = membership(group_id, user.id)
+    if not (member.get("role") in STAFF_MEMBER_ROLES or user.is_staff):
+        raise ChatError("forbidden", "Only teachers can give kudos.", 403)
+    msg = db().messages.find_one({"groupId": group_id, "seq": int(seq)})
+    if not msg or msg.get("type") == "system" or msg.get("deletedAt"):
+        raise ChatError("no_message", "That message is gone.", 404)
+    if msg["senderId"] == user.id:
+        raise ChatError("forbidden", "Kudos are for someone else's message.", 403)
+    at = now_ms()
+    name = with_honorific(member.get("name") or user.name, honorific_of(user.id))
+    had = bool((msg.get("kudos") or {}).get("u"))
+    if on:
+        change = {"$set": {"kudos": {"u": user.id, "n": name, "at": at}, "reactedAt": at}}
+    else:
+        change = {"$unset": {"kudos": ""}, "$set": {"reactedAt": at}}
+    fresh = db().messages.find_one_and_update({"_id": msg["_id"]}, change, return_document=ReturnDocument.AFTER)
+    if on and not had:
+        db().members.update_one({"groupId": group_id, "userId": msg["senderId"]}, {"$inc": {"kudos": 1}})
+        _background(lambda: _tell_author(group_id, fresh, "kudos", f"{name} marked your answer \u2b50 Great answer"))
+    elif not on and had:
+        db().members.update_one({"groupId": group_id, "userId": msg["senderId"]}, {"$inc": {"kudos": -1}})
+    return _meta_changed(group_id, fresh, at)
+
+
+def _tell_author(group_id: str, msg: dict, kind: str, body: str) -> None:
+    try:
+        g = db().groups.find_one({"_id": group_id}, projection={"title": 1, "type": 1}) or {}
+        title = g.get("title", "")
+        preview = _push_text(msg)[:80]
+        push.send_to_users([msg["senderId"]], {
+            "type": "chat_admin", "kind": kind, "groupId": group_id, "groupTitle": title, "seq": str(msg["seq"]),
+            "title": title, "body": f"{body}: \u201c{preview}\u201d" if preview else body, "text": body})
+    except Exception:  # noqa: BLE001
+        log.exception("chat: %s notification failed", kind)
+
+
+# ── question of the day ──────────────────────────────────────────────────────────────────────
+
+def _qotd_id(q: dict) -> str:
+    return str(q.get("id") or q.get("date") or "")
+
+
+def qotd(user: ChatUser) -> dict:
+    """Today's question (chatConfig.qotd). The answer and what everyone picked show only after
+    answering."""
+    q = chatconfig.qotd()
+    qid = _qotd_id(q)
+    if not q.get("enabled") or not qid or not q.get("question") or len(q.get("options") or []) < 2:
+        return {"active": False}
+    mine = db().qotd_answers.find_one({"_id": f"{qid}:{user.id}"})
+    out = {"active": True, "id": qid, "question": q["question"], "options": [str(o) for o in q["options"]],
+           "subject": str(q.get("subject") or ""), "myPick": int(mine["pick"]) if mine else -1}
+    if mine:
+        out.update(_qotd_result(q, qid))
+    return out
+
+
+def _qotd_result(q: dict, qid: str) -> dict:
+    n = len(q.get("options") or [])
+    counts = [0] * n
+    for a in db().qotd_answers.find({"qid": qid}, projection={"pick": 1}):
+        p = int(a.get("pick", -1))
+        if 0 <= p < n:
+            counts[p] += 1
+    return {"answer": int(q.get("answer", -1)), "explanation": str(q.get("explanation") or ""),
+            "counts": counts, "total": sum(counts)}
+
+
+def answer_qotd(user: ChatUser, qid: str, pick: int) -> dict:
+    q = chatconfig.qotd()
+    if not q.get("enabled") or _qotd_id(q) != str(qid):
+        raise ChatError("qotd_over", "That question has changed. Pull down to see today's.", 409)
+    try:
+        pick = int(pick)
+    except (TypeError, ValueError):
+        pick = -1
+    if not 0 <= pick < len(q.get("options") or []):
+        raise ChatError("bad_pick", "Pick one of the options.")
+    try:
+        db().qotd_answers.insert_one({"_id": f"{qid}:{user.id}", "qid": str(qid), "userId": user.id, "pick": pick,
+                                      "correct": pick == int(q.get("answer", -1)), "at": now_ms()})
+    except DuplicateKeyError:
+        pass                                       # one answer each: the first one counts
+    return qotd(user)
+
+
+# ── review inbox (group admins) ──────────────────────────────────────────────────────────────
+
+def review_items(user: ChatUser, group_id: str) -> list[dict]:
+    """What the checks stopped or took down in this group, and self-harm alerts, newest first."""
+    require_group_admin(user, group_id)
+    out = []
+    for d in db().moderation.find({"groupId": group_id, "reviewed": {"$ne": True}}).sort("createdAt", -1).limit(100):
+        out.append({"id": str(d["_id"]), "kind": d.get("kind", ""), "userId": d.get("userId", ""), "name": d.get("name", ""),
+                    "text": str(d.get("text") or "")[:500], "reasons": [str(r) for r in d.get("reasons") or []],
+                    "createdAt": int(d.get("createdAt") or 0)})
+    return out
+
+
+def dismiss_review(user: ChatUser, group_id: str, item_id: str) -> None:
+    require_group_admin(user, group_id)
+    from bson import ObjectId
+    try:
+        key = ObjectId(item_id)
+    except Exception:  # noqa: BLE001
+        key = item_id
+    db().moderation.update_one({"_id": key, "groupId": group_id}, {"$set": {"reviewed": True, "reviewedBy": user.id}})
 
 
 # ── pinned message ───────────────────────────────────────────────────────────────────────────
@@ -2149,8 +2486,32 @@ def update_group(user: ChatUser, group_id: str, body: dict) -> dict:
         changes["joinRequests"] = body["joinRequests"]
         if not g.get("match") and "match" not in changes:
             changes["match"] = _match(g) or {"coaching": [g.get("coaching")], "batch": ["*"]}
+    if "slowSeconds" in body:
+        try:
+            slow = int(body["slowSeconds"])
+        except (TypeError, ValueError):
+            slow = -1
+        if slow not in SLOW_CHOICES:
+            raise ChatError("bad_slow", "Pick one of the slow mode times.")
+        if slow != int(g.get("slowSeconds") or 0):
+            changes["slowSeconds"] = slow
+    if "examUntil" in body:
+        try:
+            until = int(body["examUntil"] or 0)
+        except (TypeError, ValueError):
+            until = -1
+        if until != 0 and not (now_ms() < until <= now_ms() + EXAM_MAX_HOURS * 3_600_000):
+            raise ChatError("bad_exam", f"Exam mode can run for up to {EXAM_MAX_HOURS} hours.")
+        changes["examUntil"] = until
     if changes:
         db().groups.update_one({"_id": group_id}, {"$set": changes})
+    if "slowSeconds" in changes:
+        slow = changes["slowSeconds"]
+        system_message(group_id, f"{who} turned off slow mode" if not slow
+                       else f"{who} turned on slow mode: one message every {_span(slow)}")
+    if "examUntil" in changes:
+        system_message(group_id, f"{who} ended exam mode: everyone can send messages again" if not changes["examUntil"]
+                       else f"{who} turned on exam mode: only admins can send messages for now")
     if "title" in changes:
         system_message(group_id, f"{who} renamed the group to “{changes['title']}”")
     if "type" in changes:

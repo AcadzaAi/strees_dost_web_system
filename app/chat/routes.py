@@ -40,6 +40,9 @@ def me():
                     "isAdmin": u.is_admin, "isStaff": u.is_staff, "avatar": service.my_avatar(u),
                     "needsName": not u.is_staff and not u.named and not service.has_saved_name(u.id),
                     "honorific": service.honorific_of(u.id) if u.is_staff else "",
+                    "status": service.status_of(u.id),
+                    "strikes": service.strike_count(u.id, chatconfig.strike_rules()[1]) if not u.is_staff else 0,
+                    "strikeLimit": chatconfig.strike_rules()[0],
                     "config": chatconfig.public(), "verify": verify.status(u, verify.clean_device(g.chat_device),
                                                                       verify.client_version(g.chat_client))})
 
@@ -214,6 +217,86 @@ def react(group_id, seq):
 def reactions(group_id):
     """Reactions changed after ?since=<ms> (catch-up after being offline)."""
     return jsonify(service.reactions_since(g.chat_user, group_id, _int("since") or 0))
+
+
+@bp.post("/me/study")
+@require_user
+def save_study():
+    """{streak, lastDay: yyyy-mm-dd}: the daily-goal streak the phone keeps."""
+    b = _body()
+    return jsonify({"ok": True, "streak": service.set_study_streak(g.chat_user, b.get("streak"), b.get("lastDay"))})
+
+
+@bp.post("/me/activity")
+@require_user
+def save_activity():
+    """{state: test | study | away}: what the student is doing in the app."""
+    return jsonify({"ok": True, "state": service.set_activity(g.chat_user, str(_body().get("state", "")))})
+
+
+@bp.get("/groups/<group_id>/activity")
+@require_user
+def activity(group_id):
+    return jsonify({"ok": True, "items": service.group_activity(g.chat_user, group_id)})
+
+
+@bp.post("/me/status")
+@require_user
+def save_status():
+    """{status}: a short line about me ("" clears it)."""
+    return jsonify({"ok": True, "status": service.set_status(g.chat_user, str(_body().get("status", "")))})
+
+
+@bp.post("/groups/<group_id>/messages/<int:seq>/doubt")
+@require_user
+def doubt(group_id, seq):
+    """{state: "open" | "solved" | "none"}."""
+    return jsonify({"ok": True, **service.set_doubt(g.chat_user, group_id, seq, str(_body().get("state", "")))})
+
+
+@bp.get("/groups/<group_id>/messages/<int:seq>/seen")
+@require_user
+def seen(group_id, seq):
+    return jsonify({"ok": True, **service.seen_count(g.chat_user, group_id, seq)})
+
+
+@bp.get("/groups/<group_id>/doubts")
+@require_user
+def doubts(group_id):
+    return jsonify({"ok": True, "items": service.list_doubts(g.chat_user, group_id, request.args.get("status", "open"))})
+
+
+@bp.post("/groups/<group_id>/messages/<int:seq>/kudos")
+@require_user
+def kudos(group_id, seq):
+    """{on: true|false}: a teacher's ⭐ on a student's message."""
+    return jsonify({"ok": True, **service.give_kudos(g.chat_user, group_id, seq, bool(_body().get("on", True)))})
+
+
+@bp.get("/qotd")
+@require_user
+def qotd():
+    return jsonify({"ok": True, **service.qotd(g.chat_user)})
+
+
+@bp.post("/qotd/answer")
+@require_user
+def qotd_answer():
+    b = _body()
+    return jsonify({"ok": True, **service.answer_qotd(g.chat_user, str(b.get("id", "")), b.get("pick"))})
+
+
+@bp.get("/groups/<group_id>/manage/review")
+@require_user
+def manage_review(group_id):
+    return jsonify({"ok": True, "items": service.review_items(g.chat_user, group_id)})
+
+
+@bp.post("/groups/<group_id>/manage/review/<item_id>/dismiss")
+@require_user
+def manage_review_dismiss(group_id, item_id):
+    service.dismiss_review(g.chat_user, group_id, item_id)
+    return jsonify({"ok": True})
 
 
 @bp.post("/groups/<group_id>/pin")

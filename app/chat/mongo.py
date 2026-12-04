@@ -84,6 +84,9 @@ def ensure_indexes() -> None:
     d.reports.create_index([("createdAt", DESCENDING)])
     d.moderation.create_index([("createdAt", DESCENDING)])
     d.scheduled.create_index([("status", ASCENDING), ("sendAt", ASCENDING)])
+    d.qotd_answers.create_index([("qid", ASCENDING)])
+    d.messages.create_index([("groupId", ASCENDING), ("doubt.s", ASCENDING)], sparse=True)
+    d.moderation.create_index([("groupId", ASCENDING), ("createdAt", DESCENDING)])
     d.scheduled.create_index([("groupId", ASCENDING), ("status", ASCENDING)])
     d.link_previews.create_index([("expiresAt", ASCENDING)], expireAfterSeconds=0)   # gone after 7 days
     log.info("chat: indexes ready")

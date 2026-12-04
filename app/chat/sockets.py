@@ -186,7 +186,9 @@ def on_typing(data):
     gid = str(data.get("groupId", ""))
     m = service.membership(gid, user.id)
     name = service.display_name(m.get("role", "student"), m.get("name") or user.name, m.get("rollNo"))
-    emit("typing", {"groupId": gid, "userId": user.id, "name": name, "typing": bool(data.get("typing"))},
+    staff = m.get("role") in service.STAFF_MEMBER_ROLES or user.is_staff
+    emit("typing", {"groupId": gid, "userId": user.id, "name": name, "typing": bool(data.get("typing")),
+                    "role": "teacher" if staff else "student"},
          to=service.group_room(gid), skip_sid=request.sid)
     return {"ok": True}
 

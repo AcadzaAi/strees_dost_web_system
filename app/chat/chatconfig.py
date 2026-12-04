@@ -59,7 +59,10 @@ DEFAULTS: dict[str, Any] = {
     "moderation": {"extraWords": [], "extraHindiWords": [], "extraCompetitors": [], "allowWords": [],
                    "extraEmojis": [], "muteMinutes": 20,
                    # links: "everyone" may send links, or only "admins" (group admins).
-                   "links": "everyone"},
+                   "links": "everyone",
+                   # Strike meter: strikeLimit explicit messages within strikeWindowDays → paused for
+                   # strikePauseHours instead of muteMinutes.
+                   "strikeLimit": 3, "strikeWindowDays": 30, "strikePauseHours": 24},
     # AI check of students' messages a few seconds after delivery (Groq, free; needs GROQ_API_KEY).
     # batchSize: messages per request. waitSeconds: how long to gather a batch before checking.
     # models: Groq models in order of use (the next one takes over when one's daily allowance ends).
@@ -99,7 +102,17 @@ DEFAULTS: dict[str, Any] = {
         "scheduleMaxDays": 30,
         # Quick replies for teachers (a list of texts), offered from the ⚡ button in the chat.
         "templates": [],
+        # The 🔥 beside a student shows from this many days of daily goal in a row.
+        "streakMin": 5,
+        # false: notifications say "New message" instead of showing what was written.
+        "notificationPreview": True,
+        # Students can't send messages between these times (India time), e.g. at night.
+        "quietHours": {"enabled": False, "from": "23:00", "to": "06:00"},
     },
+    # Question of the day, shown at the top of the chat list. Change "id" (or "date") for a new one.
+    # answer: the right option's number, counting from 0.
+    "qotd": {"enabled": False, "id": "", "date": "", "subject": "", "question": "", "options": [],
+             "answer": -1, "explanation": ""},
 }
 
 _lock = threading.Lock()
@@ -297,6 +310,47 @@ def schedule_on() -> bool:
 
 def schedule_max_days() -> int:
     return max(1, min(365, int(get()["messages"].get("scheduleMaxDays") or 30)))
+
+
+def notification_preview() -> bool:
+    return bool(get()["messages"].get("notificationPreview", True))
+
+
+def quiet_hours() -> dict:
+    q = get()["messages"].get("quietHours") or {}
+    return {"enabled": bool(q.get("enabled")), "from": str(q.get("from") or "23:00"), "to": str(q.get("to") or "06:00")}
+
+
+def _minutes(hhmm: str) -> int:
+    try:
+        h, m = hhmm.strip().split(":")
+        return (int(h) % 24) * 60 + int(m) % 60
+    except (ValueError, AttributeError):
+        return -1
+
+
+def in_quiet_hours(now_s: float | None = None) -> bool:
+    q = quiet_hours()
+    if not q["enabled"]:
+        return False
+    start, end = _minutes(q["from"]), _minutes(q["to"])
+    if start < 0 or end < 0 or start == end:
+        return False
+    t = time.gmtime((now_s if now_s is not None else time.time()) + 5.5 * 3600)
+    cur = t.tm_hour * 60 + t.tm_min
+    return start <= cur < end if start < end else (cur >= start or cur < end)
+
+
+def strike_rules() -> tuple[int, int, int]:
+    m = get().get("moderation") or {}
+    try:
+        return int(m.get("strikeLimit", 3)), max(1, int(m.get("strikeWindowDays", 30))), max(1, int(m.get("strikePauseHours", 24)))
+    except (TypeError, ValueError):
+        return 3, 30, 24
+
+
+def qotd() -> dict:
+    return dict(get().get("qotd") or {})
 
 
 def public() -> dict[str, Any]:

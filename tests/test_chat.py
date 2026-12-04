@@ -1337,3 +1337,157 @@ with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patc
     assert c.post(f"/api/chat/groups/{gid}/scheduled", headers=T("teacher1"), json={"text": "hi", "sendAt": now + 3_600_000}).status_code == 403
     _cfg.set_for_tests({})
 print("PIN / POLL / SCHEDULE TESTS PASSED")
+
+# ── doubts, kudos, streaks, status, seen, slow / exam / quiet, strikes, review, preview, qotd ──
+with mock.patch("app.chat.auth.requests.post", side_effect=fake_post), mock.patch("app.chat.push.send_to_users") as pushed:
+    c = app.test_client()
+    T = lambda u: {"Authorization": "Bearer "+tok(u), "X-Chat-Device": "tphone-123", "X-Chat-Client": "1"}
+    _svc._rate.clear(); _svc._react_times.clear(); mongo.db().members.update_many({}, {"$unset": {"restrictedUntil": ""}})
+    gd = c.post("/api/chat/admin/groups", headers=T("teacher1"), json={"title": "Doubt Lab", "type": "chat"}).get_json()["id"]
+    c.post(f"/api/chat/groups/{gd}/manage/members", headers=T("teacher1"),
+           json={"members": [{"userId": "stu1", "name": "Riya"}, {"userId": "stu2", "name": "Aman"}]})
+    send = lambda u, cid, text, **kw: c.post(f"/api/chat/groups/{gd}/messages", headers=T(u), json={"clientId": cid, "text": text, **kw})
+    d1 = send("stu1", "db-1", "Sir, how is Q5 integrated?").get_json()["message"]
+    # doubts: only my own; teachers solve; a teacher's reply solves it
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/doubt", headers=T("stu2"), json={"state": "open"}).status_code == 403
+    r = c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/doubt", headers=T("stu1"), json={"state": "open"}).get_json()
+    assert r["doubt"]["status"] == "open", r
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/doubt", headers=T("stu1"), json={"state": "solved"}).status_code == 403
+    items = c.get(f"/api/chat/groups/{gd}/doubts", headers=T("teacher1")).get_json()["items"]
+    assert [i_["seq"] for i_ in items] == [d1["seq"]], items
+    assert c.get(f"/api/chat/groups/{gd}/doubts", headers=T("stu2")).get_json()["items"] == []     # not hers
+    send("teacher1", "db-r", "Use substitution t = x^2", replyToSeq=d1["seq"])
+    m = mongo.db().messages.find_one({"groupId": gd, "seq": d1["seq"]})
+    assert m["doubt"]["s"] == "solved" and m["doubt"]["by"] == "teacher1", m.get("doubt")
+    h = c.get(f"/api/chat/groups/{gd}/messages?after=0", headers=T("stu2")).get_json()["messages"]
+    assert [x for x in h if x["seq"] == d1["seq"]][0]["doubt"]["status"] == "solved"
+    since = c.get(f"/api/chat/groups/{gd}/reactions?since=0", headers=T("stu2")).get_json()["items"]
+    assert any(i_["seq"] == d1["seq"] and i_.get("doubt") for i_ in since), since
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/doubt", headers=T("teacher1"), json={"state": "open"}).get_json()["doubt"]["status"] == "open"
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/doubt", headers=T("stu1"), json={"state": "none"}).get_json()["doubt"] is None
+    # kudos: teachers only, not on their own; counted on the member
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/kudos", headers=T("stu2"), json={}).status_code == 403
+    k = c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/kudos", headers=T("teacher1"), json={}).get_json()
+    assert k["kudos"]["by"] == "teacher1" and "Anshul" in k["kudos"]["name"], k
+    assert mongo.db().members.find_one({"groupId": gd, "userId": "stu1"})["kudos"] == 1
+    c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/kudos", headers=T("teacher1"), json={})          # twice counts once
+    assert mongo.db().members.find_one({"groupId": gd, "userId": "stu1"})["kudos"] == 1
+    assert c.post(f"/api/chat/groups/{gd}/messages/{d1['seq']}/kudos", headers=T("teacher1"), json={"on": False}).get_json()["kudos"] is None
+    assert mongo.db().members.find_one({"groupId": gd, "userId": "stu1"})["kudos"] == 0
+    # daily-goal streak: the phone reports it; messages carry it while it's alive (kept today or yesterday)
+    assert send("stu2", "st-0", "no streak yet").get_json()["message"]["streak"] == 0
+    r = c.post("/api/chat/me/study", headers=T("stu2"), json={"streak": 6, "lastDay": _svc._ist_day()}).get_json()
+    assert r["streak"] == 6, r
+    assert send("stu2", "st-1", "Day six!").get_json()["message"]["streak"] == 6
+    h = c.get(f"/api/chat/groups/{gd}/messages?after=0", headers=T("stu1")).get_json()["messages"]
+    assert all(x["streak"] == 6 for x in h if x["sender"]["id"] == "stu2"), h            # older messages show it too
+    c.post("/api/chat/me/study", headers=T("stu2"), json={"streak": 6, "lastDay": _svc._ist_day(-3)})
+    assert send("stu2", "st-2", "a gap").get_json()["message"]["streak"] == 0              # broken: hidden
+    assert c.post("/api/chat/me/study", headers=T("stu2"), json={"streak": 2, "lastDay": "yesterday"}).status_code == 400
+    assert send("teacher1", "st-3", "teachers have none").get_json()["message"]["streak"] == 0
+    # what students are doing (reported by the app): test / study, else offline
+    assert c.post("/api/chat/me/activity", headers=T("stu1"), json={"state": "test"}).get_json()["state"] == "test"
+    assert c.post("/api/chat/me/activity", headers=T("stu1"), json={"state": "dancing"}).status_code == 400
+    act = c.get(f"/api/chat/groups/{gd}/activity", headers=T("teacher1")).get_json()["items"]
+    assert act == {"stu1": "test", "stu2": "offline"}, act
+    c.post("/api/chat/me/activity", headers=T("stu1"), json={"state": "away"})
+    assert c.get(f"/api/chat/groups/{gd}/activity", headers=T("stu2")).get_json()["items"]["stu1"] == "offline"
+    c.post("/api/chat/me/activity", headers=T("stu1"), json={"state": "study"})
+    mongo.db().users.update_one({"_id": "stu1"}, {"$set": {"activity.at": int(time.time() * 1000) - 13 * 60_000}})
+    assert c.get(f"/api/chat/groups/{gd}/activity", headers=T("stu2")).get_json()["items"]["stu1"] == "offline"   # stale
+    # status: saved, moderated, shown to the other person in a private chat
+    assert c.post("/api/chat/me/status", headers=T("stu1"), json={"status": "Revising Limits 📚"}).get_json()["status"] == "Revising Limits 📚"
+    assert c.post("/api/chat/me/status", headers=T("stu1"), json={"status": "join allen instead"}).status_code == 422
+    assert c.get("/api/chat/me", headers=T("stu1")).get_json()["status"] == "Revising Limits 📚"
+    dm = c.post("/api/chat/direct", headers=T("teacher1"), json={"userId": "stu1"}).get_json()
+    dmid = (dm.get("group") or dm)["id"]
+    c.post(f"/api/chat/groups/{dmid}/messages", headers=T("teacher1"), json={"clientId": "stx-1", "text": "hi"})
+    peer = [g_ for g_ in c.get("/api/chat/groups", headers=T("teacher1")).get_json()["groups"] if g_["id"] == dmid][0]["peer"]
+    assert peer["status"] == "Revising Limits 📚", peer
+    # seen by
+    last = send("teacher1", "sn-1", "Read this please").get_json()["message"]
+    assert c.get(f"/api/chat/groups/{gd}/messages/{last['seq']}/seen", headers=T("teacher1")).get_json()["seen"] == 0
+    c.post(f"/api/chat/groups/{gd}/read", headers=T("stu1"), json={"seq": last["seq"]})
+    sn = c.get(f"/api/chat/groups/{gd}/messages/{last['seq']}/seen", headers=T("teacher1")).get_json()
+    assert sn["seen"] == 1 and sn["total"] == 2, sn
+    # slow mode: admins set it; students wait; teachers don't
+    assert c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"slowSeconds": 7}).status_code == 400
+    assert c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"slowSeconds": 30}).get_json()["slowSeconds"] == 30
+    _svc._rate.clear(); mongo.db().members.update_many({"groupId": gd}, {"$unset": {"lastPostAt": ""}})
+    assert send("stu1", "sl-1", "first").status_code == 200
+    r = send("stu1", "sl-2", "second")
+    assert r.status_code == 429 and r.get_json()["error"] == "slow_mode", r.get_json()
+    assert send("teacher1", "sl-3", "teachers aren't slowed").status_code == 200
+    c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"slowSeconds": 0})
+    # exam mode: only admins write until it ends; it ends by itself
+    now = int(time.time() * 1000)
+    assert c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"examUntil": now + 13 * 3_600_000}).status_code == 400
+    ex = c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"examUntil": now + 3_600_000}).get_json()
+    assert ex["examUntil"] > now and not ex["canPost"] is False, ex
+    gl = [g_ for g_ in c.get("/api/chat/groups", headers=T("stu1")).get_json()["groups"] if g_["id"] == gd][0]
+    assert gl["canPost"] is False and gl["examUntil"] > now, gl
+    r = send("stu1", "ex-1", "answer is B")
+    assert r.status_code == 403 and r.get_json()["error"] == "exam_mode", r.get_json()
+    assert send("teacher1", "ex-2", "All the best!").status_code == 200
+    mongo.db().groups.update_one({"_id": gd}, {"$set": {"examUntil": now - 1}})
+    assert send("stu1", "ex-3", "done!").status_code == 200
+    c.patch(f"/api/chat/groups/{gd}/manage", headers=T("teacher1"), json={"examUntil": 0})
+    # quiet hours (Firebase): students can't write at night; teachers can
+    _cfg.set_for_tests({"messages": {"quietHours": {"enabled": True, "from": "00:00", "to": "23:59"}}})
+    _svc._rate.clear()
+    r = send("stu1", "qh-1", "late night doubt")
+    assert r.status_code == 403 and r.get_json()["error"] == "quiet_hours", r.get_json()
+    assert send("teacher1", "qh-2", "Go to sleep!").status_code == 200
+    _cfg.set_for_tests({})
+    assert _cfg.in_quiet_hours() is False
+    # notification preview off: the push says "New message"
+    _cfg.set_for_tests({"messages": {"notificationPreview": False}})
+    pushed.reset_mock()
+    send("teacher1", "np-1", "secret answer key")
+    bodies = [x.args[1].get("body", "") for x in pushed.call_args_list if x.args[1].get("type") == "chat_message"]
+    assert bodies and all("secret" not in b and "New message" in b for b in bodies), bodies
+    _cfg.set_for_tests({})
+    # strike meter: the count shows on /me; the 3rd explicit message in 30 days pauses for 24 hours
+    mongo.db().users.update_one({"_id": "stu2"}, {"$set": {"strikes": []}})
+    mongo.db().members.update_many({"userId": "stu2"}, {"$unset": {"restrictedUntil": ""}})
+    for i in range(3):
+        _svc._rate.clear(); mongo.db().members.update_many({"userId": "stu2"}, {"$unset": {"restrictedUntil": ""}})
+        send("stu2", f"sk-{i}", "you are a chutiya")
+    me2 = c.get("/api/chat/me", headers=T("stu2")).get_json()
+    assert me2["strikes"] == 3 and me2["strikeLimit"] == 3, me2
+    paused = mongo.db().members.find_one({"groupId": gd, "userId": "stu2"})["restrictedUntil"]
+    assert paused - int(time.time() * 1000) > 23 * 3_600_000, paused
+    # review inbox: admins see what was stopped in their group and can clear it
+    assert c.get(f"/api/chat/groups/{gd}/manage/review", headers=T("stu1")).status_code == 403
+    inbox = c.get(f"/api/chat/groups/{gd}/manage/review", headers=T("teacher1")).get_json()["items"]
+    assert inbox and inbox[0]["kind"] == "blocked" and inbox[0]["userId"] == "stu2", inbox
+    assert c.post(f"/api/chat/groups/{gd}/manage/review/{inbox[0]['id']}/dismiss", headers=T("teacher1")).get_json()["ok"]
+    assert len(c.get(f"/api/chat/groups/{gd}/manage/review", headers=T("teacher1")).get_json()["items"]) == len(inbox) - 1
+    # typing says who is a teacher
+    tq = socketio.test_client(app, namespace="/chat", auth={"token": tok("teacher1")})
+    sq = socketio.test_client(app, namespace="/chat", auth={"token": tok("stu1")})
+    sq.get_received("/chat")
+    tq.emit("typing", {"groupId": gd, "typing": True}, namespace="/chat", callback=True)
+    ty = [e for e in sq.get_received("/chat") if e["name"] == "typing"]
+    assert ty and (ty[0]["args"][0] if isinstance(ty[0]["args"], list) else ty[0]["args"])["role"] == "teacher", ty
+    # question of the day (Firebase): answer once; the answer and counts show after answering
+    assert c.get("/api/chat/qotd", headers=T("stu1")).get_json()["active"] is False
+    _cfg.set_for_tests({"qotd": {"enabled": True, "id": "2026-12-05", "subject": "Maths", "question": "d/dx of x^2?",
+                                 "options": ["x", "2x", "x^2"], "answer": 1, "explanation": "Power rule"}})
+    q = c.get("/api/chat/qotd", headers=T("stu1")).get_json()
+    assert q["active"] and q["myPick"] == -1 and "answer" not in q, q
+    assert c.post("/api/chat/qotd/answer", headers=T("stu1"), json={"id": "2026-12-05", "pick": 9}).status_code == 400
+    a1 = c.post("/api/chat/qotd/answer", headers=T("stu1"), json={"id": "2026-12-05", "pick": 1}).get_json()
+    assert a1["myPick"] == 1 and a1["answer"] == 1 and a1["counts"] == [0, 1, 0], a1
+    a2 = c.post("/api/chat/qotd/answer", headers=T("stu1"), json={"id": "2026-12-05", "pick": 0}).get_json()
+    assert a2["myPick"] == 1 and a2["total"] == 1, a2                                            # first answer stays
+    assert c.post("/api/chat/qotd/answer", headers=T("stu2"), json={"id": "old", "pick": 0}).status_code == 409
+    _cfg.set_for_tests({})
+with mock.patch("app.chat.auth.requests.post", side_effect=fake_post):
+    c = app.test_client()
+    T = lambda u: {"Authorization": "Bearer "+tok(u), "X-Chat-Device": "tphone-123", "X-Chat-Client": "1"}
+    for av in ("g3", "b3"):
+        r = c.post("/api/chat/me/avatar", headers=T("stu1"), json={"avatar": av})
+        assert r.status_code == 200 and c.get("/api/chat/me", headers=T("stu1")).get_json()["avatar"] == av, r.get_json()
+    assert c.post("/api/chat/me/avatar", headers=T("stu1"), json={"avatar": "g4"}).status_code == 400
+print("DOUBT / KUDOS / STREAK / STATUS / SEEN / SLOW / EXAM / QUIET / STRIKES / REVIEW / QOTD TESTS PASSED")
