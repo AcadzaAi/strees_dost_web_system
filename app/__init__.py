@@ -18,6 +18,7 @@ from .api.feedback_routes import bp as feedback_bp
 from .api.focus_prompts_routes import bp as focus_prompts_bp
 from .api.leaderboard_routes import bp as leaderboard_bp
 from .api.streak_routes import bp as streak_bp
+from .api.support_routes import bp as support_bp, start_support_inbox
 from .api.question_routes import init_question_service
 from .config import Config
 from .extensions import db, migrate, socketio, limiter
@@ -58,9 +59,13 @@ def create_app():
     app.register_blueprint(leaderboard_bp)
     # Daily streak kept on the server (MongoDB, the chat's database): same on every phone.
     app.register_blueprint(streak_bp)
+    # Complaints with replies both ways (app <-> support inbox), MongoDB like the chat.
+    app.register_blueprint(support_bp)
     init_question_service(app)
     # Group chat for the student app: on only when MONGODB_URI is set.
     init_chat(app)
+    # Reads support replies from the Titan inbox every minute (needs SUPPORT_IMAP_PASSWORD).
+    start_support_inbox(app)
 
     return app
 
