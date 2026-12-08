@@ -34,7 +34,8 @@ Calls (Authorization: Bearer <Acadza token>):
   GET  /api/support/tickets                my complaints, newest first, with unread flags
   GET  /api/support/tickets/<id>           one complaint and all its messages (marks replies read;
                                            ?peek=1 leaves them unread, for the reply popup)
-  POST /api/support/tickets/<id>/read      the student tapped Done on the reply popup
+  POST /api/support/tickets/<id>/read      {resolved?}: the student tapped Okay on the reply popup
+                                           (resolved: true marks the complaint resolved)
   POST /api/support/tickets/<id>/messages  {text}  the student answers from the app
   GET  /api/support/unread                 {count}: complaints with a reply not read yet
 Support (the link in the complaint email, no login):
@@ -375,7 +376,11 @@ def mark_read(tid: str):
     if err:
         return err
     d, user = who
-    r = d.support_tickets.update_one({"_id": tid.upper(), "userId": user.id}, {"$set": {"unreadForStudent": False}})
+    body = request.get_json(force=True, silent=True) or {}
+    change = {"unreadForStudent": False}
+    if body.get("resolved") is True:
+        change["status"] = "resolved"            # the student tapped Okay: satisfied with the answer
+    r = d.support_tickets.update_one({"_id": tid.upper(), "userId": user.id}, {"$set": change})
     return jsonify({"ok": r.matched_count > 0})
 
 
@@ -392,7 +397,8 @@ def student_reply(tid: str):
     msg = _message("student", text)
     t = d.support_tickets.find_one_and_update(
         {"_id": tid.upper(), "userId": user.id},
-        {"$push": {"messages": msg}, "$set": {"updatedAt": _now(), "status": "open"}},
+        # Answering back (not satisfied): the reply counts as read, the complaint is open again.
+        {"$push": {"messages": msg}, "$set": {"updatedAt": _now(), "status": "open", "unreadForStudent": False}},
         return_document=True,
     )
     if not t:
@@ -452,6 +458,10 @@ def _reply_page(t: dict, key: str, sent: bool) -> Response:
         for m in t.get("messages") or []
     )
     who = " · ".join(html.escape(str(x)) for x in (t.get("name"), t.get("contact"), str(t.get("accountType", "")).upper(), t.get("coaching")) if x)
+    status = {"resolved": "Student marked this resolved", "answered": "Waiting for the student",
+              "open": "Waiting for your reply"}.get(str(t.get("status", "open")), "")
+    if status:
+        who += f" · <b>{status}</b>"
     page = _PAGE.format(
         tid=html.escape(t["_id"]), who=who, msgs=msgs, key=html.escape(key),
         sent='<div class="ok">Reply sent. The student will see it in the app.</div>' if sent else "",
