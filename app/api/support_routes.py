@@ -80,7 +80,9 @@ REPLY_FROM = {SUPPORT_EMAIL, IMAP_USER.lower()} | {
 }
 POLL_SECONDS = 60
 MAX_TEXT = 4000
-TAG_RE = re.compile(r"\[Complaint #([A-Z0-9]{6})\]")
+# TAG_RE = re.compile(r"\[Complaint #([A-Z0-9]{6})\]")
+# New mails say "[ACADZA COMPLAINT #…]"; older ones "[Complaint #…]". Replies to either still match.
+TAG_RE = re.compile(r"\[(?:ACADZA COMPLAINT|Complaint) #([A-Z0-9]{6})\]", re.IGNORECASE)
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I
 
 
@@ -123,7 +125,8 @@ def _caller():
 
 
 def _subject(ticket: dict) -> str:
-    return f"[Complaint #{ticket['_id']}] {str(ticket.get('accountType', '')).upper()} - {ticket.get('contact') or ticket.get('name')}"
+    # return f"[Complaint #{ticket['_id']}] {str(ticket.get('accountType', '')).upper()} - {ticket.get('contact') or ticket.get('name')}"
+    return f"[ACADZA COMPLAINT #{ticket['_id']}] {str(ticket.get('accountType', '')).upper()} - {ticket.get('contact') or ticket.get('name')}"
 
 
 def _mail_to() -> list[str]:
@@ -166,7 +169,8 @@ def _send_mail(ticket: dict, text: str, first: bool, password: str = "") -> bool
         '<div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:640px;margin:0 auto;">'
         + button +
         '<div style="background:#3D56F0;color:#fff;padding:16px 20px;border-radius:12px 12px 0 0;">'
-        f'<h2 style="margin:0;font-size:18px;">{"New complaint" if first else "Student replied"} #{ticket["_id"]}</h2></div>'
+        # f'<h2 style="margin:0;font-size:18px;">{"New complaint" if first else "Student replied"} #{ticket["_id"]}</h2></div>'
+        f'<h2 style="margin:0;font-size:18px;">{"ACADZA COMPLAINT" if first else "Student replied"} #{ticket["_id"]}</h2></div>'
         '<table style="width:100%;border-collapse:collapse;background:#fff;border:1px solid #e2e8f0;'
         f'border-top:none;font-size:14px;">{body_rows}</table>' + button + "</div>"
     )
@@ -176,7 +180,8 @@ def _send_mail(ticket: dict, text: str, first: bool, password: str = "") -> bool
         try:
             mail = MIMEText(page, "html", "utf-8")
             mail["Subject"] = subject
-            mail["From"] = email.utils.formataddr(("Complaints", IMAP_USER))
+            # mail["From"] = email.utils.formataddr(("Complaints", IMAP_USER))
+            mail["From"] = email.utils.formataddr(("ACADZA COMPLAINT", IMAP_USER))
             mail["To"] = SUPPORT_EMAIL
             mail["Reply-To"] = SUPPORT_EMAIL
             mail[NOTIFY_HEADER] = "notify"
@@ -199,7 +204,8 @@ def _send_mail(ticket: dict, text: str, first: bool, password: str = "") -> bool
         import resend
         resend.api_key = api_key
         resend.Emails.send({
-            "from": "Complaints <onboarding@resend.dev>",
+            # "from": "Complaints <onboarding@resend.dev>",
+            "from": "ACADZA COMPLAINT <onboarding@resend.dev>",
             # Where the old feedback mail goes (known to be deliverable with this Resend account).
             "to": _mail_to(),
             "subject": subject,
@@ -611,7 +617,9 @@ def poll_once() -> int:
                 continue
             if conn.select(f'"{folder}"', readonly=True)[0] != "OK":
                 continue
-            typ, data = conn.search(None, f'(SINCE {since} SUBJECT "[Complaint #")')
+            # typ, data = conn.search(None, f'(SINCE {since} SUBJECT "[Complaint #")')
+            # "COMPLAINT #" matches both the new "[ACADZA COMPLAINT #…]" and the old "[Complaint #…]".
+            typ, data = conn.search(None, f'(SINCE {since} SUBJECT "COMPLAINT #")')
             if typ != "OK":
                 continue
             for num in (data[0] or b"").split()[-200:]:
