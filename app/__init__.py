@@ -25,6 +25,7 @@ from .extensions import db, migrate, socketio, limiter
 from .db.sqlite_schema_fix import ensure_sessions_academic_columns
 from .realtime import socket_events  # noqa: F401
 from .chat import init_chat
+from .live import init_live
 
 
 def create_app():
@@ -64,6 +65,9 @@ def create_app():
     init_question_service(app)
     # Group chat for the student app: on only when MONGODB_URI is set.
     init_chat(app)
+    # Zoom live classes for the student app (/api/live/*). Its calls answer 503 until the Zoom keys
+    # are set; self-contained in app/live so it can move to the Acadza backend later.
+    init_live(app)
     # Reads support replies from the Titan inbox every minute (needs SUPPORT_IMAP_PASSWORD).
     start_support_inbox(app)
 
