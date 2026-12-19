@@ -156,6 +156,7 @@ def _out(b: dict, staff_view: bool = False) -> dict:
             "type": aud.get("type"),
             "batches": [{"value": v, "label": batch_label(v)} for v in aud.get("batches") or []],
             "students": aud.get("studentNames") or [],
+            "studentIds": aud.get("studentIds") or [],
         }
         out["seen"] = int(b.get("seen") or 0)
         out["reached"] = int(b.get("reached") or 0)
