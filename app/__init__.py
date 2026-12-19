@@ -19,6 +19,7 @@ from .api.focus_prompts_routes import bp as focus_prompts_bp
 from .api.leaderboard_routes import bp as leaderboard_bp
 from .api.streak_routes import bp as streak_bp
 from .api.support_routes import bp as support_bp, start_support_inbox
+from .api.broadcast_routes import bp as broadcast_bp, ensure_indexes as broadcast_indexes
 from .api.question_routes import init_question_service
 from .config import Config
 from .extensions import db, migrate, socketio, limiter
@@ -62,6 +63,9 @@ def create_app():
     app.register_blueprint(streak_bp)
     # Complaints with replies both ways (app <-> support inbox), MongoDB like the chat.
     app.register_blueprint(support_bp)
+    # Broadcasts: a teacher's message that pops up in students' apps until they tap Okay.
+    app.register_blueprint(broadcast_bp)
+    broadcast_indexes()
     init_question_service(app)
     # Group chat for the student app: on only when MONGODB_URI is set.
     init_chat(app)

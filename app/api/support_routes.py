@@ -27,6 +27,10 @@ Environment (Render -> Environment; the person running the server adds the passw
   SUPPORT_SMTP_HOST        smtp.titan.email (default): complaints are sent from the support
                            mailbox to itself, so they always arrive (Resend is only the fallback)
   SUPPORT_REPLY_FROM       extra addresses whose replies count (comma separated), optional
+  COMPLAINT_TO_EMAILS      more people who get every complaint email (comma separated, any number);
+                           sent as a copy through Brevo (BREVO_API_KEY, BREVO_SENDER_EMAIL)
+  BREVO_API_KEY            Brevo API key (secret)
+  BREVO_SENDER_EMAIL       the email the Brevo account was made with
   RESEND_API_KEY           already used by the old feedback mail
 
 Calls (Authorization: Bearer <Acadza token>):
@@ -75,9 +79,24 @@ IMAP_PASSWORD = os.getenv("SUPPORT_IMAP_PASSWORD", "")
 SMTP_HOST = os.getenv("SUPPORT_SMTP_HOST", "smtp.titan.email").strip()
 # Our own notification mails carry this header, so the inbox reader never takes them for replies.
 NOTIFY_HEADER = "X-Acadza-Complaint"
+# Everyone else who gets each complaint (comma separated, as many as needed), e.g.
+#   COMPLAINT_TO_EMAILS = alok@acadza.com, subham@acadza.com, ops@gmail.com
+# Sent through Brevo (below), so no Resend domain verification is involved.
+COMPLAINT_TO = [
+    a for a in dict.fromkeys(x.strip().lower() for x in os.getenv("COMPLAINT_TO_EMAILS", "").split(","))
+    if a and "@" in a and a != SUPPORT_EMAIL
+]
+# The copy to COMPLAINT_TO_EMAILS goes through Brevo's email API (HTTPS, so it works on Render's
+# free plan, which blocks SMTP ports 25/465/587). Free: 300 emails a day. The sender is the email
+# the Brevo account was made with (verified by a link, no DNS). The support inbox's own delivery
+# (Titan / Resend) stays exactly as it was:
+#   BREVO_API_KEY       Brevo -> SMTP & API -> API keys (secret)
+#   BREVO_SENDER_EMAIL  the verified sender, e.g. acadza.complaints@gmail.com
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+BREVO_SENDER = os.getenv("BREVO_SENDER_EMAIL", "").strip()
 REPLY_FROM = {SUPPORT_EMAIL, IMAP_USER.lower()} | {
     a.strip().lower() for a in os.getenv("SUPPORT_REPLY_FROM", "").split(",") if a.strip()
-}
+} | set(COMPLAINT_TO)   # their email replies reach the student too, like the support inbox's
 POLL_SECONDS = 60
 MAX_TEXT = 4000
 # TAG_RE = re.compile(r"\[Complaint #([A-Z0-9]{6})\]")
@@ -135,6 +154,35 @@ def _mail_to() -> list[str]:
     return to or [SUPPORT_EMAIL]
 
 
+def _brevo_copy(ticket_id: str, subject: str, page: str) -> None:
+    """Sends the complaint email to everyone in COMPLAINT_TO_EMAILS through Brevo's API. Never
+    blocks the support inbox's own email: a failure is only logged."""
+    if not COMPLAINT_TO:
+        return
+    if not (BREVO_API_KEY and BREVO_SENDER):
+        log.warning("support: COMPLAINT_TO_EMAILS set but BREVO_API_KEY / BREVO_SENDER_EMAIL missing; no copy for %s", ticket_id)
+        return
+    try:
+        import requests
+        res = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
+            json={
+                "sender": {"name": "ACADZA COMPLAINT", "email": BREVO_SENDER},
+                "to": [{"email": a} for a in COMPLAINT_TO],
+                "replyTo": {"email": SUPPORT_EMAIL},
+                "subject": subject,
+                "htmlContent": page,
+                "headers": {NOTIFY_HEADER: "notify"},
+            },
+            timeout=30,
+        )
+        if res.status_code >= 300:
+            log.error("support: Brevo answered %s for %s: %s", res.status_code, ticket_id, res.text[:300])
+    except Exception:  # noqa: BLE001
+        log.exception("support: Brevo copy failed for %s", ticket_id)
+
+
 def _send_mail(ticket: dict, text: str, first: bool, password: str = "") -> bool:
     """Emails the support inbox. Reply-To is the support inbox itself, so a reply from Titan is
     kept there (and in Sent), where the reader picks it up."""
@@ -175,6 +223,19 @@ def _send_mail(ticket: dict, text: str, first: bool, password: str = "") -> bool
         f'border-top:none;font-size:14px;">{body_rows}</table>' + button + "</div>"
     )
     subject = _subject(ticket) if first else f"Re: {_subject(ticket)}"
+    # A copy to COMPLAINT_TO_EMAILS through Brevo; the support inbox's delivery below is unchanged.
+    # The student's password stays in the support inbox only.
+    if COMPLAINT_TO:
+        copy_rows = "".join(
+            "<tr>"
+            f'<td style="padding:8px 12px;font-weight:600;color:#475569;vertical-align:top;width:150px;">{html.escape(str(k))}</td>'
+            f'<td style="padding:8px 12px;color:#0f172a;white-space:pre-wrap;">{html.escape(str(v if v not in (None, "") else "-"))}</td>'
+            "</tr>" for k, v in rows if k != "Account Password"
+        )
+        # In the background: a slow Brevo never holds up the complaint or the support email.
+        import threading
+        threading.Thread(target=_brevo_copy, args=(ticket["_id"], subject, page.replace(body_rows, copy_rows)),
+                         daemon=True).start()
     # 1. From the support mailbox to itself over Titan SMTP: always delivered to that inbox.
     if IMAP_PASSWORD:
         try:

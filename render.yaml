@@ -41,6 +41,14 @@ services:
         sync: false
       - key: FEEDBACK_TO_EMAILS
         sync: false
+      # Everyone else who gets each complaint email (comma separated), sent through Brevo
+      - key: COMPLAINT_TO_EMAILS
+        sync: false
+      # Brevo sends the copy to COMPLAINT_TO_EMAILS (its API works on the free plan, where SMTP is blocked)
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
       # Backward-compatible fallback while existing deployments migrate.
       - key: FEEDBACK_TO_EMAIL
         sync: false
