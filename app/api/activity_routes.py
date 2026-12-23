@@ -62,7 +62,7 @@ FIREBASE_DB_URL = os.getenv(
 SETTINGS_PATH = "homeConfig/brands/acadza/salesActivity"
 DEFAULT_BATCH = 10
 # A student is mailed only once they have gone quiet this long (or paid): never half-way through buying.
-DEFAULT_QUIET_MIN = 10
+DEFAULT_QUIET_MIN = 5
 MAX_EVENTS_PER_CALL = 200
 MAX_STUDENTS_PER_PDF = 150
 MAX_ROWS_PER_STUDENT = 80
@@ -431,6 +431,81 @@ def _stopped(events: list[dict]) -> str:
     return f"{what} ({where})" if where and where not in what else what
 
 
+# ── course by course ────────────────────────────────────────────────────────────────────────
+# Which course an action was about, from the button's words, the page, the checkout's coupon or the
+# payment screen's product. Checked longest first ("Apex Prime" before "Apex", "Main + Advanced"
+# before "Main"). Letters and digits only, so "JEE Main + Advanced", "jee-main-advanced-2027" and
+# "ACADZAJEEMAINSADVANCE27" all match.
+COURSES = [
+    ("apexprime", "Apex Prime"),
+    ("apex", "Apex"),
+    ("vijeta", "VIJETA"),
+    ("earlystarter", "Early Starter"),
+    ("mainsadvance", "JEE Main + Advanced test series"),
+    ("mainadvance", "JEE Main + Advanced test series"),
+    ("jeeadvance", "JEE Advanced test series"),
+    ("jeemain", "JEE Main test series"),
+    ("bitsat", "BITSAT test series"),
+    ("neet", "NEET test series"),
+    ("phoenix", "VIJETA"),
+    ("titan", "VIJETA"),
+]
+GENERAL = "Other pages"
+_ALNUM = re.compile(r"[^a-z0-9]")
+
+
+def _course_in(text: str) -> str | None:
+    t = _ALNUM.sub("", (text or "").lower())
+    for key, label in COURSES:
+        if key in t:
+            return label
+    return None
+
+
+def _course_of(e: dict) -> str | None:
+    """The button / product first, then the page it happened on."""
+    return _course_in(f"{e.get('what', '')} {e.get('detail', '')}") or _course_in(e.get("where", ""))
+
+
+def _by_course(events: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Each course the student touched, with its events. The payment screen's actions (Pay,
+    closed window, went back) belong to the course whose checkout was opened last."""
+    groups: dict[str, list[dict]] = {}
+    last_checkout: str | None = None
+    for e in events:
+        c = _course_of(e)
+        if c is None and e["kind"] in ("pay", "payfail", "leftcheckout", "paid"):
+            c = last_checkout
+        if e["kind"] == "checkout" and c:
+            last_checkout = c
+        groups.setdefault(c or GENERAL, []).append(e)
+    named = [(c, ev) for c, ev in groups.items() if c != GENERAL]
+    # Furthest step first, so the course they were closest to buying leads.
+    named.sort(key=lambda x: -STEPS.index(_furthest(x[1])))
+    if GENERAL in groups and (not named or any(_step_of(e) for e in groups[GENERAL])):
+        named.append((GENERAL, groups[GENERAL]))
+    return named
+
+
+COURSE_FUNNEL = [("batches", "Looked at it"), ("buy", "Tapped Buy"), ("checkout", "Payment screen"),
+                 ("pay", "Tapped Pay"), ("paid", "Paid")]
+
+
+def _course_line(ev: list[dict]) -> str:
+    """Looked at it, Tapped Buy, … for one course. Anything about a course counts as looking at it."""
+    best = STEPS.index(_furthest(ev))
+    best = max(best, STEPS.index("batches"))
+    return " \u00b7 ".join(f"{label}: {'YES' if best >= STEPS.index(step) else 'NO'}" for step, label in COURSE_FUNNEL)
+
+
+def _interest_all(events: list[dict]) -> str:
+    """Every course they touched, closest to buying first: "Apex (tapped Pay), VIJETA (looked)"."""
+    short = {"batches": "looked", "browsed": "looked", "buy": "tapped Buy", "checkout": "payment screen",
+             "pay": "tapped Pay", "paid": "paid"}
+    parts = [f"{c} ({short[_furthest(ev)]})" for c, ev in _by_course(events) if c != GENERAL]
+    return ", ".join(parts)
+
+
 # Hottest first: closest to paying without paying. Paid last.
 LEAD_ORDER = {"pay": 0, "checkout": 1, "buy": 2, "batches": 3, "browsed": 4, "paid": 5}
 LEAD_LABEL = STEP_LABEL
@@ -490,7 +565,7 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
             Paragraph(str(i), s_cell), Paragraph(esc(p.get("name")), s_cell),
             Paragraph(esc(p.get("phone") or "-"), s_cell),
             Paragraph(esc(LEAD_LABEL[lead]), s_hot if lead in HOT else s_cell),
-            Paragraph(esc(_interest(ev) or "-"), s_cell),
+            Paragraph(esc(_interest_all(ev) or "-"), s_cell),
             Paragraph(esc(_when(ev[-1]["at"])), s_cell),
         ])
     t = Table(summary, colWidths=[7 * mm, width * 0.2, width * 0.15, width * 0.23, width * 0.22, None], repeatRows=1)
@@ -521,9 +596,13 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
                       f"\u2022 {esc(LEAD_LABEL[lead])}</font>", s_name),
             Paragraph(" &nbsp;\u00b7&nbsp; ".join(info), s_info),
             Paragraph(f"Already owns: {esc(owns)} &nbsp;\u00b7&nbsp; Student ID: {esc(p['_id'])}", s_info),
-            Paragraph(funnel, s_info),
-            Paragraph(f"<b>Stopped at:</b> {esc(_stopped(ev))}"
-                      + (f" &nbsp;\u00b7&nbsp; <b>Interested in:</b> {esc(_interest(ev))}" if _interest(ev) else ""), s_info),
+            # Paragraph(funnel, s_info),
+            Paragraph(f"<b>Stopped at:</b> {esc(_stopped(ev))}", s_info),
+            *[Paragraph(f"<b>{esc(course)}</b>: " + (
+                "looked around, no course picked" if course == GENERAL else
+                esc(_course_line(cev)).replace("YES", f"<font color='{DEEP}'><b>YES</b></font>")
+                .replace("NO", f"<font color='{ORANGE}'><b>NO</b></font>")), s_info)
+              for course, cev in _by_course(ev)],
             Spacer(1, 2 * mm),
         ]
         rows = _rows(ev)
@@ -545,8 +624,9 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
         block = head + [tbl]
         if hidden:
             block.append(Paragraph(f"(+{hidden} earlier actions not shown)", s_info))
-        story.append(KeepTogether(block[:6]))
-        story += block[6:] + [Spacer(1, 7 * mm)]
+        n_head = len(head)
+        story.append(KeepTogether(block[:n_head + 1]))
+        story += block[n_head + 1:] + [Spacer(1, 7 * mm)]
 
     def footer(canvas, doc_):
         canvas.saveState()
