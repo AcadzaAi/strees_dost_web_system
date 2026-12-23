@@ -8,8 +8,8 @@ opens, and a finished payment. Nothing from tests, chats or anything else is sen
 
 Each time BATCH different students have activity not yet mailed, those students go out together
 in one PDF (name, phone, email, coaching, course, what they already own, and everything they did,
-with the time). BATCH is Firebase salesActivity/batchStudents (default 10), so it can go up or down
-at any time without a redeploy. salesActivity/enabled = false stops collecting and mailing.
+with the time). BATCH is Firebase homeConfig/brands/acadza/salesActivity/batchStudents (default 10), so it can go up or down
+at any time without a redeploy. …/salesActivity/enabled = false stops collecting and mailing.
 
 Render settings:
   SALES_REPORT_EMAILS   who gets the PDF (comma separated, any number)
@@ -57,6 +57,8 @@ FIREBASE_DB_URL = os.getenv(
     "FIREBASE_DB_URL", "https://acadza-dost-default-rtdb.asia-southeast1.firebasedatabase.app"
 ).strip().rstrip("/")
 
+# Under homeConfig, which the database rules let anyone read (a new top-level node is refused).
+SETTINGS_PATH = "homeConfig/brands/acadza/salesActivity"
 DEFAULT_BATCH = 10
 MAX_EVENTS_PER_CALL = 200
 MAX_STUDENTS_PER_PDF = 150
@@ -92,12 +94,12 @@ _cfg: dict = {"at": 0.0, "value": {}}
 
 
 def config() -> dict:
-    """Firebase salesActivity/ (public read), kept for 5 minutes. {enabled, batch}."""
+    """Firebase homeConfig/brands/acadza/salesActivity (public read), kept 5 minutes. {enabled, batch}."""
     now = time.time()
     if now - _cfg["at"] > 300:
         value = {}
         try:
-            res = requests.get(f"{FIREBASE_DB_URL}/salesActivity.json", timeout=8)
+            res = requests.get(f"{FIREBASE_DB_URL}/{SETTINGS_PATH}.json", timeout=8)
             if res.status_code == 200 and isinstance(res.json(), dict):
                 value = res.json()
         except Exception:  # noqa: BLE001

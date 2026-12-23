@@ -68,7 +68,7 @@ def create_app():
     app.register_blueprint(broadcast_bp)
     broadcast_indexes()
     # Sales activity: what students open and tap on the course / test series pages, mailed to
-    # SALES_REPORT_EMAILS as a PDF every N students (Firebase salesActivity/batchStudents).
+    # SALES_REPORT_EMAILS as a PDF every N students (Firebase homeConfig/brands/acadza/salesActivity).
     app.register_blueprint(activity_bp)
     activity_indexes()
     init_question_service(app)
