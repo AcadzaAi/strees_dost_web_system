@@ -20,6 +20,7 @@ from .api.leaderboard_routes import bp as leaderboard_bp
 from .api.streak_routes import bp as streak_bp
 from .api.support_routes import bp as support_bp, start_support_inbox
 from .api.broadcast_routes import bp as broadcast_bp, ensure_indexes as broadcast_indexes
+from .api.activity_routes import bp as activity_bp, ensure_indexes as activity_indexes
 from .api.question_routes import init_question_service
 from .config import Config
 from .extensions import db, migrate, socketio, limiter
@@ -66,6 +67,10 @@ def create_app():
     # Broadcasts: a teacher's message that pops up in students' apps until they tap Okay.
     app.register_blueprint(broadcast_bp)
     broadcast_indexes()
+    # Sales activity: what students open and tap on the course / test series pages, mailed to
+    # SALES_REPORT_EMAILS as a PDF every N students (Firebase salesActivity/batchStudents).
+    app.register_blueprint(activity_bp)
+    activity_indexes()
     init_question_service(app)
     # Group chat for the student app: on only when MONGODB_URI is set.
     init_chat(app)

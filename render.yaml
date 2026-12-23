@@ -49,6 +49,9 @@ services:
         sync: false
       - key: BREVO_SENDER_EMAIL
         sync: false
+      # Who gets the sales activity PDF (comma separated); sent through the same Brevo account
+      - key: SALES_REPORT_EMAILS
+        sync: false
       # Backward-compatible fallback while existing deployments migrate.
       - key: FEEDBACK_TO_EMAIL
         sync: false
