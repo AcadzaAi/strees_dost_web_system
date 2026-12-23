@@ -33,6 +33,7 @@ import html
 import io
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -60,11 +61,17 @@ FIREBASE_DB_URL = os.getenv(
 # Under homeConfig, which the database rules let anyone read (a new top-level node is refused).
 SETTINGS_PATH = "homeConfig/brands/acadza/salesActivity"
 DEFAULT_BATCH = 10
+# A student is mailed only once they have gone quiet this long (or paid): never half-way through buying.
+DEFAULT_QUIET_MIN = 10
 MAX_EVENTS_PER_CALL = 200
 MAX_STUDENTS_PER_PDF = 150
 MAX_ROWS_PER_STUDENT = 80
-KINDS = {"screen", "tab", "tap", "page", "checkout", "paid"}
+# checkout: the app's payment screen opened; pay: "Pay ₹…" tapped; payfail: the payment window was closed
+# or failed; leftcheckout: went back from the payment screen without paying.
+KINDS = {"screen", "tab", "tap", "page", "checkout", "pay", "payfail", "leftcheckout", "paid"}
 IST = timezone(timedelta(hours=5, minutes=30))
+
+TITLE = "Acadza Students Activity"
 
 # Brand colours: deep blue, blue, orange.
 DEEP = "#0B3BC4"
@@ -110,7 +117,11 @@ def config() -> dict:
         batch = max(1, int(float(v.get("batchStudents", DEFAULT_BATCH))))
     except (TypeError, ValueError):
         batch = DEFAULT_BATCH
-    return {"enabled": v.get("enabled", True) is not False, "batch": batch}
+    try:
+        quiet = max(0, int(float(v.get("quietMinutes", DEFAULT_QUIET_MIN))))
+    except (TypeError, ValueError):
+        quiet = DEFAULT_QUIET_MIN
+    return {"enabled": v.get("enabled", True) is not False, "batch": batch, "quiet": quiet}
 
 
 def _clean_event(raw) -> dict | None:
@@ -176,6 +187,7 @@ def record():
                 "course": _text(p.get("course"), 40),
                 "owns": owns,
                 "pending": True,
+                **({"paidAt": last} if any(e["kind"] == "paid" for e in events) else {}),
             },
             "$min": {"firstAt": first},
             "$max": {"lastAt": last},
@@ -238,9 +250,14 @@ def send_batch(force: bool) -> dict:
     cfg = config()
     if not cfg["enabled"] and not force:
         return {"sent": False, "reason": "off in Firebase"}
-    waiting = d.sales_people.count_documents({"pending": True})
+    # Ready: quiet for cfg["quiet"] minutes, or paid. Someone still moving through the pages waits.
+    ready_q = {"pending": True, "$or": [{"lastAt": {"$lte": _now() - timedelta(minutes=cfg["quiet"])}},
+                                        {"paidAt": {"$gte": datetime(2000, 1, 1)}}]}
+    if force:
+        ready_q = {"pending": True}
+    waiting = d.sales_people.count_documents(ready_q)
     if waiting == 0 or (waiting < cfg["batch"] and not force):
-        return {"sent": False, "reason": f"{waiting} of {cfg['batch']} students waiting"}
+        return {"sent": False, "reason": f"{waiting} of {cfg['batch']} students ready"}
     if not SALES_TO:
         log.warning("activity: %s students waiting but SALES_REPORT_EMAILS is empty", waiting)
         return {"sent": False, "reason": "SALES_REPORT_EMAILS is empty"}
@@ -252,7 +269,7 @@ def send_batch(force: bool) -> dict:
     batch_id = secrets.token_hex(8)
     started = _now()
     try:
-        people = list(d.sales_people.find({"pending": True}).sort("lastAt", 1).limit(MAX_STUDENTS_PER_PDF))
+        people = list(d.sales_people.find(ready_q).sort("lastAt", 1).limit(MAX_STUDENTS_PER_PDF))
         ids = [p["_id"] for p in people]
         events = list(d.sales_events.find({"u": {"$in": ids}, "batch": None}).sort("at", 1))
         if events:
@@ -273,7 +290,8 @@ def send_batch(force: bool) -> dict:
         })
         if ok:
             # A student who did something new while this was being sent stays waiting for the next one.
-            d.sales_people.update_many({"_id": {"$in": ids}, "lastAt": {"$lte": started}}, {"$set": {"pending": False}})
+            d.sales_people.update_many({"_id": {"$in": ids}, "lastAt": {"$lte": started}},
+                                       {"$set": {"pending": False}, "$unset": {"paidAt": ""}})
             log.info("activity: sales PDF %s sent: %s students, %s events", batch_id, len(people), len(events))
             return {"sent": True, "students": len(people), "events": len(events)}
         # Not sent: the events go back in the queue for the next try.
@@ -287,6 +305,7 @@ def send_batch(force: bool) -> dict:
 
 # The app's own screens and the website's pages, in words the sales team uses.
 PAGE_NAMES = {
+    "/anshul-sir-course-purchases": "Anshul Sir courses page (batches & plans)",
     "/acadza-test-series": "Test series page",
     "/test-series": "Test series page",
     "/early-starter": "Early Starter page",
@@ -305,16 +324,22 @@ def _when(dt: datetime) -> str:
 def _row(e: dict) -> tuple[str, str, str]:
     kind, where, what, detail = e["kind"], e.get("where", ""), e.get("what", ""), e.get("detail", "")
     if kind == "page":
-        name = PAGE_NAMES.get(what.rstrip("/").lower(), what)
-        return where or "Web page", f"Went to {name}", detail
+        name = PAGE_NAMES.get(what.split("#")[0].rstrip("/").lower(), what)
+        return where or "Web page", f"Went to {name}", what if name != what else ""
     if kind == "tab":
         return where, f"Tab: {GROUP_NAMES.get(what.lower(), what)}", detail
     if kind == "tap":
-        return where, f"Tapped \u201c{what}\u201d", detail
+        return where, f"Tapped \u201c{what}\u201d", ""
     if kind == "checkout":
-        return where, "Opened checkout (Buy)", what or detail
+        return where, "Reached the payment screen", what or detail
+    if kind == "pay":
+        return "Payment screen", f"Tapped \u201c{what or 'Pay'}\u201d", detail
+    if kind == "payfail":
+        return "Payment screen", what or "Payment not completed", detail
+    if kind == "leftcheckout":
+        return "Payment screen", "Went back without paying", detail
     if kind == "paid":
-        return where or "Checkout", "PAYMENT DONE", what or detail
+        return where or "Payment screen", "PAYMENT DONE", what or detail
     return where or what, "Opened", detail
 
 
@@ -330,17 +355,86 @@ def _rows(events: list[dict]) -> list[tuple[datetime, str, str, str, str]]:
     return out
 
 
-def _lead(events: list[dict]) -> str:
-    kinds = {e["kind"] for e in events}
-    if "paid" in kinds:
+# How far a student got, in order. A tap counts by what its button says on the site:
+# "Batches", "See all three plans", "Compare", "Explore VIJETA" = looked at batches / plans;
+# "Buy VIJETA: ₹4,719", "Join Apex Prime" = tapped Buy.
+STEPS = ["browsed", "batches", "buy", "checkout", "pay", "paid"]
+STEP_LABEL = {
+    "browsed": "Only browsed",
+    "batches": "Looked at batches / plans",
+    "buy": "Tapped Buy, didn't reach payment",
+    "checkout": "Reached payment, didn't tap Pay",
+    "pay": "Tapped Pay, payment not completed",
+    "paid": "Paid",
+}
+FUNNEL = [("batches", "Saw batches / plans"), ("checkout", "Reached payment screen"),
+          ("pay", "Tapped Pay"), ("paid", "Paid")]
+_BATCH_WORDS = re.compile(r"\b(batch(es)?|plans?|compare|explore|syllabus|see all|view all|details|know more)\b", re.I)
+_BUY_WORDS = re.compile(r"\b(buy|join|enrol+|subscribe|purchase|get started|add to cart|checkout|book)\b", re.I)
+_BATCH_PAGES = ("batch", "plan", "purchase", "test-series", "vijeta", "early-starter", "livecourse")
+
+
+def _step_of(e: dict) -> str | None:
+    kind, what = e["kind"], e.get("what", "")
+    if kind in ("paid",):
         return "paid"
-    if "checkout" in kinds:
-        return "buy"
-    return "browsed"
+    if kind in ("pay", "payfail"):
+        return "pay"
+    if kind in ("checkout", "leftcheckout"):
+        return "checkout"
+    if kind == "tap":
+        if _BUY_WORDS.search(what):
+            return "buy"
+        if _BATCH_WORDS.search(what):
+            return "batches"
+    if kind == "page" and any(w in what.lower() for w in _BATCH_PAGES):
+        return "batches"
+    if kind == "tab":
+        return "batches"
+    return None
 
 
-LEAD_ORDER = {"buy": 0, "browsed": 1, "paid": 2}
-LEAD_LABEL = {"buy": "Tapped Buy, not paid", "browsed": "Browsed", "paid": "Paid"}
+def _furthest(events: list[dict]) -> str:
+    best = 0
+    for e in events:
+        st = _step_of(e)
+        if st:
+            best = max(best, STEPS.index(st))
+    return STEPS[best]
+
+
+def _reached(events: list[dict], step: str) -> bool:
+    return STEPS.index(_furthest(events)) >= STEPS.index(step)
+
+
+def _lead(events: list[dict]) -> str:
+    return _furthest(events)
+
+
+def _interest(events: list[dict]) -> str:
+    """What they were about to buy: the payment screen's product, else the last Buy button."""
+    for e in reversed(events):
+        if e["kind"] in ("pay", "paid") and e.get("detail"):
+            return e["detail"]
+    for e in reversed(events):
+        if e["kind"] == "tap" and _BUY_WORDS.search(e.get("what", "")):
+            return e["what"]
+    for e in reversed(events):
+        if e["kind"] == "checkout" and e.get("what"):
+            return e["what"]
+    return ""
+
+
+def _stopped(events: list[dict]) -> str:
+    """The last thing they did, in words."""
+    where, what, _ = _row(events[-1])
+    return f"{what} ({where})" if where and where not in what else what
+
+
+# Hottest first: closest to paying without paying. Paid last.
+LEAD_ORDER = {"pay": 0, "checkout": 1, "buy": 2, "batches": 3, "browsed": 4, "paid": 5}
+LEAD_LABEL = STEP_LABEL
+HOT = {"pay", "checkout", "buy"}
 
 
 def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) -> bytes:
@@ -362,7 +456,8 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
     s_head = ParagraphStyle("hd", parent=s_cell, fontName="Helvetica-Bold", textColor=colors.white)
 
     def esc(v) -> str:
-        return html.escape(str(v or ""))
+        # The PDF's built-in fonts have no rupee sign: "Rs" instead of a box.
+        return html.escape(str(v or "").replace("\u20b9", "Rs "))
 
     people = sorted(people, key=lambda p: (LEAD_ORDER[_lead(by_user[p["_id"]])], -by_user[p["_id"]][-1]["at"].timestamp()))
     counts = {k: sum(1 for p in people if _lead(by_user[p["_id"]]) == k) for k in LEAD_ORDER}
@@ -370,14 +465,15 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=14 * mm, rightMargin=14 * mm,
                             topMargin=12 * mm, bottomMargin=12 * mm,
-                            title="Student activity for sales", author="Student activity")
+                            title=TITLE, author=TITLE)
     width = A4[0] - 28 * mm
     story: list = []
 
-    header = Table([[Paragraph("Student activity for sales", s_title)],
+    hot = counts["pay"] + counts["checkout"] + counts["buy"]
+    header = Table([[Paragraph(TITLE, s_title)],
                     [Paragraph(f"{len(people)} students \u00b7 sent {esc(_when(at))} (IST) \u00b7 "
-                               f"{counts['buy']} tapped Buy without paying \u00b7 {counts['browsed']} browsed \u00b7 "
-                               f"{counts['paid']} paid", s_sub)]], colWidths=[width])
+                               f"{hot} close to buying \u00b7 {counts['batches']} looked at batches \u00b7 "
+                               f"{counts['browsed']} only browsed \u00b7 {counts['paid']} paid", s_sub)]], colWidths=[width])
     header.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), deep),
         ("LEFTPADDING", (0, 0), (-1, -1), 12), ("RIGHTPADDING", (0, 0), (-1, -1), 12),
@@ -386,17 +482,18 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
     story += [header, Spacer(1, 4 * mm)]
 
     # One line per student first: who to call, at a glance.
-    summary = [[Paragraph(h, s_head) for h in ("#", "Student", "Phone", "Status", "Last seen")]]
+    summary = [[Paragraph(h, s_head) for h in ("#", "Student", "Phone", "How far they got", "Interested in", "Last seen")]]
     for i, p in enumerate(people, 1):
         ev = by_user[p["_id"]]
         lead = _lead(ev)
         summary.append([
             Paragraph(str(i), s_cell), Paragraph(esc(p.get("name")), s_cell),
             Paragraph(esc(p.get("phone") or "-"), s_cell),
-            Paragraph(esc(LEAD_LABEL[lead]), s_hot if lead == "buy" else s_cell),
+            Paragraph(esc(LEAD_LABEL[lead]), s_hot if lead in HOT else s_cell),
+            Paragraph(esc(_interest(ev) or "-"), s_cell),
             Paragraph(esc(_when(ev[-1]["at"])), s_cell),
         ])
-    t = Table(summary, colWidths=[8 * mm, width * 0.36, width * 0.2, width * 0.22, None], repeatRows=1)
+    t = Table(summary, colWidths=[7 * mm, width * 0.2, width * 0.15, width * 0.23, width * 0.22, None], repeatRows=1)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), blue),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F7FF")]),
@@ -412,12 +509,21 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
         info = [f"Phone: <b>{esc(p.get('phone') or '-')}</b>", f"Email: {esc(p.get('email') or '-')}",
                 f"Coaching: {esc(p.get('coaching') or '-')}", f"Course: {esc(p.get('course') or '-')}"]
         owns = ", ".join(p.get("owns") or []) or "nothing yet"
-        badge_color = ORANGE if lead == "buy" else (DEEP if lead == "paid" else BLUE)
+        badge_color = ORANGE if lead in HOT else (DEEP if lead == "paid" else BLUE)
+        funnel = " &nbsp;\u00b7&nbsp; ".join(
+            # Words, not tick marks: the PDF's built-in fonts have none that every viewer shows.
+            (f"{esc(label)}: <font color='{DEEP}'><b>YES</b></font>" if _reached(ev, step)
+             else f"{esc(label)}: <font color='{ORANGE}'><b>NO</b></font>")
+            for step, label in FUNNEL
+        )
         head = [
             Paragraph(f"{i}. {esc(p.get('name'))} &nbsp;<font color='{badge_color}' size='9'>"
                       f"\u2022 {esc(LEAD_LABEL[lead])}</font>", s_name),
             Paragraph(" &nbsp;\u00b7&nbsp; ".join(info), s_info),
             Paragraph(f"Already owns: {esc(owns)} &nbsp;\u00b7&nbsp; Student ID: {esc(p['_id'])}", s_info),
+            Paragraph(funnel, s_info),
+            Paragraph(f"<b>Stopped at:</b> {esc(_stopped(ev))}"
+                      + (f" &nbsp;\u00b7&nbsp; <b>Interested in:</b> {esc(_interest(ev))}" if _interest(ev) else ""), s_info),
             Spacer(1, 2 * mm),
         ]
         rows = _rows(ev)
@@ -425,7 +531,7 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
         rows = rows[-MAX_ROWS_PER_STUDENT:]
         data = [[Paragraph(h, s_head) for h in ("Time (IST)", "Where", "What they did", "Details")]]
         for at_, where, what, detail, kind in rows:
-            st = s_hot if kind in ("checkout", "paid") else s_cell
+            st = s_hot if kind in ("checkout", "pay", "payfail", "leftcheckout", "paid") else s_cell
             data.append([Paragraph(esc(_when(at_)), s_cell), Paragraph(esc(where), s_cell),
                          Paragraph(esc(what), st), Paragraph(esc(detail), s_cell)])
         tbl = Table(data, colWidths=[width * 0.17, width * 0.25, width * 0.33, None], repeatRows=1)
@@ -439,8 +545,8 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
         block = head + [tbl]
         if hidden:
             block.append(Paragraph(f"(+{hidden} earlier actions not shown)", s_info))
-        story.append(KeepTogether(block[:4]))
-        story += block[4:] + [Spacer(1, 7 * mm)]
+        story.append(KeepTogether(block[:6]))
+        story += block[6:] + [Spacer(1, 7 * mm)]
 
     def footer(canvas, doc_):
         canvas.saveState()
@@ -458,7 +564,7 @@ def _mail(people: list[dict], by_user: dict, pdf: bytes, at: datetime) -> tuple[
         "<tr>"
         f"<td style='padding:6px 10px;'>{html.escape(str(p.get('name') or ''))}</td>"
         f"<td style='padding:6px 10px;'>{html.escape(str(p.get('phone') or '-'))}</td>"
-        f"<td style='padding:6px 10px;color:{ORANGE if _lead(by_user[p['_id']]) == 'buy' else '#0f172a'};'>"
+        f"<td style='padding:6px 10px;color:{ORANGE if _lead(by_user[p['_id']]) in HOT else '#0f172a'};'>"
         f"{LEAD_LABEL[_lead(by_user[p['_id']])]}</td>"
         "</tr>"
         for p in sorted(people, key=lambda p: LEAD_ORDER[_lead(by_user[p["_id"]])])
@@ -466,12 +572,12 @@ def _mail(people: list[dict], by_user: dict, pdf: bytes, at: datetime) -> tuple[
     page = (
         f"<div style='font-family:Arial,sans-serif;color:#0f172a;'>"
         f"<div style='background:{DEEP};color:#fff;padding:14px 16px;font-size:18px;font-weight:bold;'>"
-        f"Student activity for sales</div>"
+        f"{TITLE}</div>"
         f"<p>{len(people)} students looked at courses or test series in the app. Everything each one "
         f"opened and tapped, with phone and email, is in the attached PDF.</p>"
         f"<table style='border-collapse:collapse;font-size:14px;'>"
         f"<tr style='background:{BLUE};color:#fff;'><th style='padding:6px 10px;text-align:left;'>Student</th>"
-        f"<th style='padding:6px 10px;text-align:left;'>Phone</th><th style='padding:6px 10px;text-align:left;'>Status</th></tr>"
+        f"<th style='padding:6px 10px;text-align:left;'>Phone</th><th style='padding:6px 10px;text-align:left;'>How far they got</th></tr>"
         f"{rows}</table></div>"
     )
     stamp = at.replace(tzinfo=timezone.utc).astimezone(IST)
@@ -480,12 +586,12 @@ def _mail(people: list[dict], by_user: dict, pdf: bytes, at: datetime) -> tuple[
             "https://api.brevo.com/v3/smtp/email",
             headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
             json={
-                "sender": {"name": "Student activity", "email": BREVO_SENDER},
+                "sender": {"name": TITLE, "email": BREVO_SENDER},
                 "to": [{"email": a} for a in SALES_TO],
-                "subject": f"Student activity: {len(people)} students ({stamp.strftime('%d %b, %I:%M %p')})",
+                "subject": f"{TITLE}: {len(people)} students ({stamp.strftime('%d %b, %I:%M %p')})",
                 "htmlContent": page,
                 "attachment": [{
-                    "name": f"student-activity-{stamp.strftime('%Y%m%d-%H%M')}.pdf",
+                    "name": f"acadza-students-activity-{stamp.strftime('%Y%m%d-%H%M')}.pdf",
                     "content": base64.b64encode(pdf).decode(),
                 }],
             },
@@ -513,3 +619,24 @@ def ensure_indexes() -> None:
         d.sales_events.create_index([("at", ASCENDING)], expireAfterSeconds=90 * 24 * 3600, name="at_ttl")
     except Exception:  # noqa: BLE001
         log.warning("activity: could not create indexes")
+    start_loop()
+
+
+_loop_started = False
+
+
+def start_loop() -> None:
+    """Every 2 minutes (while the server is awake): mails the students who have gone quiet, so a
+    batch doesn't wait for someone else's next tap. On the free plan the server sleeps when idle;
+    the check then runs again as soon as anything wakes it."""
+    global _loop_started
+    if _loop_started:
+        return
+    _loop_started = True
+
+    def loop() -> None:
+        while True:
+            time.sleep(120)
+            maybe_send()
+
+    threading.Thread(target=loop, daemon=True).start()
