@@ -169,6 +169,11 @@ def record():
         return jsonify({"ok": True, "stored": 0})
     p = body.get("profile") if isinstance(body.get("profile"), dict) else {}
     owns = [_text(x, 40) for x in (p.get("owns") or []) if _text(x, 40)][:20]
+    # Only courses they don't have yet go to sales.
+    owned = owned_courses(owns, user.batches)
+    events = drop_owned(events, owned)
+    if not events:
+        return jsonify({"ok": True, "stored": 0})
 
     for e in events:
         e.update(u=user.id, batch=None)
@@ -186,6 +191,7 @@ def record():
                 "email": _text(p.get("email"), 120),
                 "course": _text(p.get("course"), 40),
                 "owns": owns,
+                "ownedCourses": sorted(owned),
                 "pending": True,
                 **({"paidAt": last} if any(e["kind"] == "paid" for e in events) else {}),
             },
@@ -277,6 +283,9 @@ def send_batch(force: bool) -> dict:
         by_user: dict[str, list[dict]] = {}
         for e in events:
             by_user.setdefault(e["u"], []).append(e)
+        # Bought one of these courses while waiting: that course is left out now too.
+        owned_of = {p["_id"]: set(p.get("ownedCourses") or []) for p in people}
+        by_user = {u: kept for u, ev in by_user.items() if (kept := drop_owned(ev, owned_of.get(u, set())))}
         people = [p for p in people if by_user.get(p["_id"])]
         if not people:
             d.sales_people.update_many({"_id": {"$in": ids}, "lastAt": {"$lte": started}}, {"$set": {"pending": False}})
@@ -467,6 +476,43 @@ def _course_of(e: dict) -> str | None:
     return _course_in(f"{e.get('what', '')} {e.get('detail', '')}") or _course_in(e.get("where", ""))
 
 
+# Screens only a buyer can open (their own VIJETA lectures, their test series planner, their live
+# course): never a lead, always left out.
+OWNED_SCREENS = ("VIJETA course (owned)", "Test series:", "Live course")
+_BATCH_RE = re.compile(r"^(.+?)Course(Math|Maths|Chem|Chemistry|Physics|Bio|Biology)Enrolled$", re.I)
+
+
+def owned_courses(owns: list[str], batches) -> set[str]:
+    """The courses a student already has: what the app says they own (VIJETA, test series plans)
+    plus their live batch (apexCourseMathEnrolled → Apex, apexPrime… → Apex Prime)."""
+    out = {c for c in (_course_in(o) for o in owns or []) if c}
+    for b in batches or ():
+        m = _BATCH_RE.match(str(b))
+        if m:
+            c = _course_in(m.group(1))
+            if c in ("Apex", "Apex Prime"):
+                out.add(c)
+    return out
+
+
+def drop_owned(events: list[dict], owned: set[str]) -> list[dict]:
+    """Only what they don't have yet: actions about an owned course, or on a buyer-only screen, go.
+    The payment screen's Pay / closed window / went back follow their checkout's course."""
+    out, last_checkout = [], None
+    for e in events:
+        if any(str(e.get("where", "")).startswith(x) for x in OWNED_SCREENS):
+            continue
+        c = _course_of(e)
+        if c is None and e["kind"] in ("pay", "payfail", "leftcheckout"):
+            c = last_checkout
+        if e["kind"] == "checkout":
+            last_checkout = c
+        if c and c in owned and e["kind"] != "paid":
+            continue
+        out.append(e)
+    return out
+
+
 def _by_course(events: list[dict]) -> list[tuple[str, list[dict]]]:
     """Each course the student touched, with its events. The payment screen's actions (Pay,
     closed window, went back) belong to the course whose checkout was opened last."""
@@ -583,7 +629,7 @@ def build_pdf(people: list[dict], by_user: dict[str, list[dict]], at: datetime) 
         lead = _lead(ev)
         info = [f"Phone: <b>{esc(p.get('phone') or '-')}</b>", f"Email: {esc(p.get('email') or '-')}",
                 f"Coaching: {esc(p.get('coaching') or '-')}", f"Course: {esc(p.get('course') or '-')}"]
-        owns = ", ".join(p.get("owns") or []) or "nothing yet"
+        owns = ", ".join(p.get("ownedCourses") or p.get("owns") or []) or "nothing yet"
         badge_color = ORANGE if lead in HOT else (DEEP if lead == "paid" else BLUE)
         funnel = " &nbsp;\u00b7&nbsp; ".join(
             # Words, not tick marks: the PDF's built-in fonts have none that every viewer shows.
