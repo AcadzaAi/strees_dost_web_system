@@ -198,6 +198,7 @@ EVENT_NAMES = {
     "check_start", "check_done", "check_save_tap", "invite_open", "check_again",
     "plan_shown", "plan_open", "plan_step", "plan_back", "score_update", "plan_sheet", "plan_done",
     "reminder_set", "reminder_permission", "reminder_sent", "reminder_open", "streak_day",
+    "focus_start", "focus_end", "focus_setup",
 }
 MAX_EVENTS = 100
 MAX_PROPS = 20
