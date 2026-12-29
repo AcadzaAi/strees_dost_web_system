@@ -1,0 +1,184 @@
+"""NEET Dost score: each student's Score Check result and later score snapshots, kept on the server
+so the score belongs to the account (same on every phone, survives a reinstall).
+
+Stored in MongoDB (the chat's database), like the streak: the SQL tables are recreated on deploy.
+
+Collections:
+  neet_scores   one document per snapshot: userId, at, source (check|practice|recheck), mid, low,
+                high, target, rankLow, rankHigh, focus[], recommendations[], answers{}, results[]
+  neet_users    _id <userId>; latest (the newest snapshot, without results), firstAt, updatedAt
+
+Calls (Authorization: Bearer <Acadza token>, the same token the app already has):
+  POST /api/neet/score             one snapshot; a repeat with the same clientId is stored once
+  GET  /api/neet/score/latest      the newest snapshot, or {"latest": null}
+  GET  /api/neet/score/history     up to 90 snapshots, newest last (for the chart)
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from flask import Blueprint, jsonify, request
+
+from ..extensions import limiter
+
+log = logging.getLogger(__name__)
+
+bp = Blueprint("neet", __name__, url_prefix="/api/neet")
+
+MAX_LIST = 60           # answers / results / focus items kept per snapshot
+MAX_HISTORY = 90
+SOURCES = {"check", "practice", "recheck"}
+
+
+def _db():
+    from ..chat import settings
+    if not settings.ENABLED:
+        return None
+    from ..chat.mongo import db
+    return db()
+
+
+_indexed = False
+
+
+def _ensure_indexes(d) -> None:
+    global _indexed
+    if _indexed:
+        return
+    from pymongo import ASCENDING
+    d.neet_scores.create_index([("userId", ASCENDING), ("at", ASCENDING)])
+    d.neet_scores.create_index([("userId", ASCENDING), ("clientId", ASCENDING)], unique=True, sparse=True)
+    _indexed = True
+
+
+def _caller():
+    """(database, user id) or a ready error response."""
+    d = _db()
+    if d is None:
+        return None, (jsonify({"error": "unavailable", "message": "NEET score sync is off on this server."}), 503)
+    from ..chat.auth import AuthError, verify_token
+    try:
+        user = verify_token(request.headers.get("Authorization", ""))
+    except AuthError as exc:
+        return None, (jsonify({"error": "unauthorized", "reason": str(exc)}), 401)
+    try:
+        _ensure_indexes(d)
+    except Exception:  # noqa: BLE001  the calls still work without the index
+        log.warning("neet: could not create index")
+    return (d, user.id), None
+
+
+def _int(v, lo: int = 0, hi: int = 720) -> int:
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return lo
+
+
+def _text(v, limit: int = 120) -> str:
+    return str(v or "").strip()[:limit]
+
+
+def _clean_focus(items) -> list[dict]:
+    out = []
+    for f in (items if isinstance(items, list) else [])[:MAX_LIST]:
+        if isinstance(f, dict):
+            out.append({"name": _text(f.get("name")), "subject": _text(f.get("subject"), 20),
+                        "gain": _int(f.get("gain")), "questions": _int(f.get("questions"), 0, 200),
+                        "minutes": _int(f.get("minutes"), 0, 600)})
+    return out
+
+
+def _clean_recs(items) -> list[dict]:
+    out = []
+    for r in (items if isinstance(items, list) else [])[:MAX_LIST]:
+        if isinstance(r, dict):
+            out.append({"chapter": _text(r.get("chapter")), "tool": _text(r.get("tool"), 30),
+                        "reason": _text(r.get("reason"), 30), "gain": _int(r.get("gain")),
+                        "minutes": _int(r.get("minutes"), 0, 600)})
+    return out
+
+
+def _clean_results(items) -> list[dict]:
+    out = []
+    for r in (items if isinstance(items, list) else [])[:MAX_LIST]:
+        if isinstance(r, dict):
+            out.append({"questionId": _text(r.get("questionId"), 60), "chapter": _text(r.get("chapter")),
+                        "subject": _text(r.get("subject"), 20), "difficulty": _text(r.get("difficulty"), 10),
+                        "correct": bool(r.get("correct")), "seconds": _int(r.get("seconds"), 0, 3600)})
+    return out
+
+
+def _public(doc: dict | None) -> dict | None:
+    if not doc:
+        return None
+    doc = dict(doc)
+    doc.pop("_id", None)
+    doc.pop("userId", None)
+    if isinstance(doc.get("at"), datetime):
+        doc["at"] = doc["at"].isoformat()
+    return doc
+
+
+@bp.post("/score")
+@limiter.limit("30 per minute")
+def save_score():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    body = request.get_json(force=True, silent=True) or {}
+    now = datetime.now(timezone.utc)
+    snap = {
+        "userId": uid,
+        "at": now,
+        "source": body.get("source") if body.get("source") in SOURCES else "check",
+        "mid": _int(body.get("mid")), "low": _int(body.get("low")), "high": _int(body.get("high")),
+        "target": _int(body.get("target")),
+        "rankLow": _int(body.get("rankLow"), 0, 5_000_000), "rankHigh": _int(body.get("rankHigh"), 0, 5_000_000),
+        "focus": _clean_focus(body.get("focus")),
+        "recommendations": _clean_recs(body.get("recommendations")),
+        "answers": {(_text(k, 30)): _int(v, 0, 20) for k, v in (body.get("answers") or {}).items()}
+        if isinstance(body.get("answers"), dict) else {},
+        "results": _clean_results(body.get("results")),
+    }
+    client_id = _text(body.get("clientId"), 64)
+    if client_id:
+        snap["clientId"] = client_id
+        if d.neet_scores.find_one({"userId": uid, "clientId": client_id}, {"_id": 1}):
+            return jsonify({"ok": True, "duplicate": True})
+    d.neet_scores.insert_one(snap)
+    latest = {k: v for k, v in snap.items() if k not in ("results", "userId", "_id")}
+    d.neet_users.update_one(
+        {"_id": uid},
+        {"$set": {"latest": latest, "updatedAt": now}, "$setOnInsert": {"firstAt": now}},
+        upsert=True,
+    )
+    return jsonify({"ok": True, "latest": _public(latest)})
+
+
+@bp.get("/score/latest")
+@limiter.limit("60 per minute")
+def latest_score():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    doc = d.neet_users.find_one({"_id": uid}) or {}
+    return jsonify({"ok": True, "latest": _public(doc.get("latest"))})
+
+
+@bp.get("/score/history")
+@limiter.limit("30 per minute")
+def history():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    rows = list(d.neet_scores.find(
+        {"userId": uid},
+        projection={"_id": 0, "at": 1, "mid": 1, "low": 1, "high": 1, "target": 1, "source": 1},
+    ).sort("at", -1).limit(MAX_HISTORY))
+    rows.reverse()
+    return jsonify({"ok": True, "history": [_public(r) for r in rows]})

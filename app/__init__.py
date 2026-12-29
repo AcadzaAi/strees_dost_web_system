@@ -18,6 +18,7 @@ from .api.feedback_routes import bp as feedback_bp
 from .api.focus_prompts_routes import bp as focus_prompts_bp
 from .api.leaderboard_routes import bp as leaderboard_bp
 from .api.streak_routes import bp as streak_bp
+from .api.neet_routes import bp as neet_bp
 from .api.support_routes import bp as support_bp, start_support_inbox
 from .api.broadcast_routes import bp as broadcast_bp, ensure_indexes as broadcast_indexes
 from .api.activity_routes import bp as activity_bp, ensure_indexes as activity_indexes
@@ -62,6 +63,8 @@ def create_app():
     app.register_blueprint(leaderboard_bp)
     # Daily streak kept on the server (MongoDB, the chat's database): same on every phone.
     app.register_blueprint(streak_bp)
+    # NEET Dost: each student's Score Check result and score history (MongoDB, like the streak).
+    app.register_blueprint(neet_bp)
     # Complaints with replies both ways (app <-> support inbox), MongoDB like the chat.
     app.register_blueprint(support_bp)
     # Broadcasts: a teacher's message that pops up in students' apps until they tap Okay.
