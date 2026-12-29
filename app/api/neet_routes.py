@@ -12,6 +12,10 @@ Calls (Authorization: Bearer <Acadza token>, the same token the app already has)
   POST /api/neet/score             one snapshot; a repeat with the same clientId is stored once
   GET  /api/neet/score/latest      the newest snapshot, or {"latest": null}
   GET  /api/neet/score/history     up to 90 snapshots, newest last (for the chart)
+  POST /api/neet/events            a batch of app events (Score Check, Today's plan); each has an id
+                                   and a resend is stored once. Collection neet_events:
+                                   userId, id, name, at (phone time), receivedAt, props{}
+  GET  /api/neet/events/mine       the caller's last 200 events (to check tracking from the app side)
 """
 from __future__ import annotations
 
@@ -49,6 +53,8 @@ def _ensure_indexes(d) -> None:
     from pymongo import ASCENDING
     d.neet_scores.create_index([("userId", ASCENDING), ("at", ASCENDING)])
     d.neet_scores.create_index([("userId", ASCENDING), ("clientId", ASCENDING)], unique=True, sparse=True)
+    d.neet_events.create_index([("userId", ASCENDING), ("id", ASCENDING)], unique=True)
+    d.neet_events.create_index([("name", ASCENDING), ("at", ASCENDING)])
     _indexed = True
 
 
@@ -100,11 +106,14 @@ def _clean_recs(items) -> list[dict]:
     return out
 
 
+MAX_RESULTS = 600      # answers behind a score: the check plus tests from the plan (newest kept)
+
+
 def _clean_results(items) -> list[dict]:
     out = []
-    for r in (items if isinstance(items, list) else [])[:MAX_LIST]:
+    for r in (items if isinstance(items, list) else [])[-MAX_RESULTS:]:
         if isinstance(r, dict):
-            out.append({"questionId": _text(r.get("questionId"), 60), "chapter": _text(r.get("chapter")),
+            out.append({"questionId": _text(r.get("questionId"), 80), "chapter": _text(r.get("chapter")),
                         "subject": _text(r.get("subject"), 20), "difficulty": _text(r.get("difficulty"), 10),
                         "correct": bool(r.get("correct")), "seconds": _int(r.get("seconds"), 0, 3600)})
     return out
@@ -182,3 +191,77 @@ def history():
     ).sort("at", -1).limit(MAX_HISTORY))
     rows.reverse()
     return jsonify({"ok": True, "history": [_public(r) for r in rows]})
+
+
+# ── Tracking ────────────────────────────────────────────────────────────────────────────────────
+EVENT_NAMES = {
+    "check_start", "check_done", "check_save_tap", "invite_open", "check_again",
+    "plan_shown", "plan_open", "plan_step", "plan_back", "score_update",
+}
+MAX_EVENTS = 100
+MAX_PROPS = 20
+
+
+def _clean_props(e: dict) -> dict:
+    out = {}
+    for k, v in list(e.items())[:MAX_PROPS + 3]:
+        if k in ("id", "name", "at"):
+            continue
+        key = _text(k, 30)
+        if isinstance(v, bool) or isinstance(v, (int, float)):
+            out[key] = v
+        elif isinstance(v, list):
+            out[key] = [_text(x, 120) for x in v[:20]]
+        else:
+            out[key] = _text(v, 200)
+        if len(out) >= MAX_PROPS:
+            break
+    return out
+
+
+@bp.post("/events")
+@limiter.limit("60 per minute")
+def save_events():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    body = request.get_json(force=True, silent=True) or {}
+    items = body.get("events") if isinstance(body.get("events"), list) else []
+    now = datetime.now(timezone.utc)
+    docs = []
+    for e in items[:MAX_EVENTS]:
+        if not isinstance(e, dict):
+            continue
+        name = _text(e.get("name"), 40)
+        eid = _text(e.get("id"), 64)
+        if name not in EVENT_NAMES or not eid:
+            continue
+        try:
+            at = datetime.fromtimestamp(int(e.get("at")) / 1000, tz=timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            at = now
+        docs.append({"userId": uid, "id": eid, "name": name, "at": at, "receivedAt": now, "props": _clean_props(e)})
+    stored = 0
+    if docs:
+        from pymongo.errors import BulkWriteError
+        try:
+            stored = len(d.neet_events.insert_many(docs, ordered=False).inserted_ids)
+        except BulkWriteError as exc:  # repeats (same id) are skipped, the rest are stored
+            stored = exc.details.get("nInserted", 0)
+    return jsonify({"ok": True, "stored": stored, "received": len(docs)})
+
+
+@bp.get("/events/mine")
+@limiter.limit("30 per minute")
+def my_events():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    rows = list(d.neet_events.find({"userId": uid}, projection={"_id": 0, "userId": 0}).sort("at", -1).limit(200))
+    for r in rows:
+        for k in ("at", "receivedAt"):
+            if isinstance(r.get(k), datetime):
+                r[k] = r[k].isoformat()
+    return jsonify({"ok": True, "events": rows})
