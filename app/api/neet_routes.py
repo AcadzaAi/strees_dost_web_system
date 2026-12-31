@@ -16,13 +16,20 @@ Calls (Authorization: Bearer <Acadza token>, the same token the app already has)
                                    and a resend is stored once. Collection neet_events:
                                    userId, id, name, at (phone time), receivedAt, props{}
   GET  /api/neet/events/mine       the caller's last 200 events (to check tracking from the app side)
+  POST /api/neet/rooms/heartbeat   "I'm on duty in this room" every minute during a Study Mode session;
+                                   returns the room's live count and everyone on duty (neet_presence,
+                                   rows expire 150 s after the last heartbeat)
+  POST /api/neet/rooms/leave       the session ended
+  GET  /api/neet/rooms             live rooms, busiest first
+  GET  /api/neet/leaderboard       this week (Monday, India time): marks gained in the NEET score,
+                                   then minutes on duty; top 50 and the caller's own place
 """
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from ..extensions import limiter
 
@@ -55,6 +62,9 @@ def _ensure_indexes(d) -> None:
     d.neet_scores.create_index([("userId", ASCENDING), ("clientId", ASCENDING)], unique=True, sparse=True)
     d.neet_events.create_index([("userId", ASCENDING), ("id", ASCENDING)], unique=True)
     d.neet_events.create_index([("name", ASCENDING), ("at", ASCENDING)])
+    # Study rooms: a presence row per student, removed by MongoDB itself once it expires.
+    d.neet_presence.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)
+    d.neet_presence.create_index([("room", ASCENDING), ("expireAt", ASCENDING)])
     _indexed = True
 
 
@@ -68,6 +78,7 @@ def _caller():
         user = verify_token(request.headers.get("Authorization", ""))
     except AuthError as exc:
         return None, (jsonify({"error": "unauthorized", "reason": str(exc)}), 401)
+    g.neet_user = user   # for _caller_user (the board's names) without checking the token twice
     try:
         _ensure_indexes(d)
     except Exception:  # noqa: BLE001  the calls still work without the index
@@ -198,7 +209,7 @@ EVENT_NAMES = {
     "check_start", "check_done", "check_save_tap", "invite_open", "check_again",
     "plan_shown", "plan_open", "plan_step", "plan_back", "score_update", "plan_sheet", "plan_done",
     "reminder_set", "reminder_permission", "reminder_sent", "reminder_open", "streak_day",
-    "focus_start", "focus_end", "focus_setup",
+    "focus_start", "focus_end", "focus_setup", "shorts_setting", "shorts_blocked", "board_open",
 }
 MAX_EVENTS = 100
 MAX_PROPS = 20
@@ -267,3 +278,129 @@ def my_events():
             if isinstance(r.get(k), datetime):
                 r[k] = r[k].isoformat()
     return jsonify({"ok": True, "events": rows})
+
+
+# ── Study rooms and this week's board ──────────────────────────────────────────────────────────
+IST = timezone(timedelta(hours=5, minutes=30))
+PRESENCE_SECONDS = 150          # a missed heartbeat or two is fine; then the student drops out of the room
+BOARD_SIZE = 50
+BOARD_SCAN = 5000               # students looked at for one board (enough for now; move to a nightly job past this)
+
+
+def _caller_user():
+    """(database, user) or a ready error response; also keeps the student's name for the board."""
+    who, err = _caller()
+    if err:
+        return None, err
+    d, uid = who
+    user = getattr(g, "neet_user", None)
+    if user is not None and getattr(user, "named", False):
+        d.neet_users.update_one({"_id": uid}, {"$set": {"name": _text(user.name, 60)}}, upsert=True)
+    return (d, uid), None
+
+
+def _room_key(v) -> str:
+    key = "".join(ch for ch in str(v or "").lower() if ch.isalnum() or ch in ":_- ")[:60].strip()
+    return key or "all"
+
+
+def _short_name(name: str) -> str:
+    parts = [p for p in str(name or "").split() if p]
+    if not parts:
+        return "NEET aspirant"
+    return parts[0][:20] + (f" {parts[1][0].upper()}." if len(parts) > 1 else "")
+
+
+def _live_counts(d, room: str, now: datetime) -> tuple[int, int]:
+    return (d.neet_presence.count_documents({"room": room, "expireAt": {"$gt": now}}),
+            d.neet_presence.count_documents({"expireAt": {"$gt": now}}))
+
+
+@bp.post("/rooms/heartbeat")
+@limiter.limit("30 per minute")
+def room_heartbeat():
+    who, err = _caller_user()
+    if err:
+        return err
+    d, uid = who
+    body = request.get_json(force=True, silent=True) or {}
+    now = datetime.now(timezone.utc)
+    room = _room_key(body.get("room"))
+    d.neet_presence.update_one({"_id": uid}, {"$set": {
+        "room": room, "label": _text(body.get("label"), 80), "sessionId": _text(body.get("sessionId"), 64),
+        "expireAt": now + timedelta(seconds=PRESENCE_SECONDS), "updatedAt": now,
+    }}, upsert=True)
+    in_room, total = _live_counts(d, room, now)
+    return jsonify({"ok": True, "room": {"key": room, "count": in_room}, "total": total})
+
+
+@bp.post("/rooms/leave")
+@limiter.limit("30 per minute")
+def room_leave():
+    who, err = _caller()
+    if err:
+        return err
+    d, uid = who
+    d.neet_presence.delete_one({"_id": uid})
+    return jsonify({"ok": True})
+
+
+@bp.get("/rooms")
+@limiter.limit("30 per minute")
+def rooms():
+    who, err = _caller()
+    if err:
+        return err
+    d, _uid = who
+    now = datetime.now(timezone.utc)
+    rows = list(d.neet_presence.aggregate([
+        {"$match": {"expireAt": {"$gt": now}}},
+        {"$group": {"_id": "$room", "label": {"$first": "$label"}, "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}}, {"$limit": 30},
+    ]))
+    return jsonify({"ok": True, "rooms": [{"key": r["_id"], "label": r.get("label") or "", "count": r["count"]} for r in rows],
+                    "total": sum(r["count"] for r in rows)})
+
+
+@bp.get("/leaderboard")
+@limiter.limit("20 per minute")
+def leaderboard():
+    who, err = _caller_user()
+    if err:
+        return err
+    d, uid = who
+    now_ist = datetime.now(IST)
+    week_start = (now_ist - timedelta(days=now_ist.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = week_start.astimezone(timezone.utc)
+
+    # Marks gained: latest score this week minus the score just before the week (or the first one in it).
+    latest = {r["_id"]: r for r in d.neet_scores.aggregate([
+        {"$match": {"at": {"$gte": start}}}, {"$sort": {"at": 1}},
+        {"$group": {"_id": "$userId", "first": {"$first": "$mid"}, "last": {"$last": "$mid"}}},
+        {"$limit": BOARD_SCAN},
+    ])}
+    gains = {}
+    for u, r in latest.items():
+        before = d.neet_scores.find_one({"userId": u, "at": {"$lt": start}}, {"mid": 1}, sort=[("at", -1)])
+        base = before["mid"] if before else r["first"]
+        gains[u] = max(0, int(r["last"]) - int(base))
+
+    # Minutes on duty: Study Mode sessions finished this week.
+    minutes = {r["_id"]: int(r["m"]) for r in d.neet_events.aggregate([
+        {"$match": {"name": "focus_end", "at": {"$gte": start}}},
+        {"$group": {"_id": "$userId", "m": {"$sum": "$props.minutes"}}},
+        {"$limit": BOARD_SCAN},
+    ])}
+
+    users = set(gains) | set(minutes)
+    names = {doc["_id"]: doc.get("name", "") for doc in d.neet_users.find({"_id": {"$in": list(users)}}, {"name": 1})}
+    ranked = sorted(users, key=lambda u: (-gains.get(u, 0), -minutes.get(u, 0)))
+    ranked = [u for u in ranked if gains.get(u, 0) > 0 or minutes.get(u, 0) > 0]
+
+    def row(i, u):
+        return {"rank": i + 1, "name": _short_name(names.get(u, "")), "gain": gains.get(u, 0),
+                "minutes": minutes.get(u, 0), "me": u == uid}
+
+    rows = [row(i, u) for i, u in enumerate(ranked[:BOARD_SIZE])]
+    me = next((row(i, u) for i, u in enumerate(ranked) if u == uid), None)
+    return jsonify({"ok": True, "weekStart": week_start.date().isoformat(), "rows": rows, "me": me})
