@@ -23,6 +23,12 @@ Calls (Authorization: Bearer <Acadza token>, the same token the app already has)
   GET  /api/neet/rooms             live rooms, busiest first
   GET  /api/neet/leaderboard       this week (Monday, India time): marks gained in the NEET score,
                                    then minutes on duty; top 50 and the caller's own place
+  POST /api/neet/practice          one submitted Practice Dost test: practiceId, level (EASY/MEDIUM/HARD),
+                                   correct, attempted, total, submittedAt; stored once per test
+                                   (neet_practice, _id "<userId>:<practiceId>")
+  GET  /api/neet/board             the weekly questions board: ?tab=overall|easy|medium|hard and
+                                   optional ?w=1,2,3 (points per Easy/Medium/Hard correct answer for
+                                   Overall); top 50, the caller's place and the gap to the one above
 """
 from __future__ import annotations
 
@@ -65,6 +71,8 @@ def _ensure_indexes(d) -> None:
     # Study rooms: a presence row per student, removed by MongoDB itself once it expires.
     d.neet_presence.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)
     d.neet_presence.create_index([("room", ASCENDING), ("expireAt", ASCENDING)])
+    # Weekly questions board: tests by week.
+    d.neet_practice.create_index([("at", ASCENDING)])
     _indexed = True
 
 
@@ -210,6 +218,9 @@ EVENT_NAMES = {
     "plan_shown", "plan_open", "plan_step", "plan_back", "score_update", "plan_sheet", "plan_done",
     "reminder_set", "reminder_permission", "reminder_sent", "reminder_open", "streak_day",
     "focus_start", "focus_end", "focus_setup", "shorts_setting", "shorts_blocked", "board_open",
+    # Weekly questions board, and the test series offers.
+    "board_tab", "board_practice", "board_practice_open",
+    "ts_offer_shown", "ts_offer_open", "ts_offer_choose", "ts_owned_open", "locked_card_shown",
 }
 MAX_EVENTS = 100
 MAX_PROPS = 20
@@ -404,3 +415,115 @@ def leaderboard():
     rows = [row(i, u) for i, u in enumerate(ranked[:BOARD_SIZE])]
     me = next((row(i, u) for i, u in enumerate(ranked) if u == uid), None)
     return jsonify({"ok": True, "weekStart": week_start.date().isoformat(), "rows": rows, "me": me})
+
+
+# ── Weekly questions board ───────────────────────────────────────────────────────────────────────
+# Counts correct answers in submitted Practice Dost tests, by the level the student chose for the
+# test. A test counts in the week it was submitted (its own submit time, India week from Monday).
+
+LEVELS = ("EASY", "MEDIUM", "HARD")
+DEFAULT_WEIGHTS = (1, 2, 3)
+MAX_QUESTIONS = 200
+
+
+def _level(v) -> str:
+    t = str(v or "").upper()
+    if "EASY" in t:
+        return "EASY"
+    if "HARD" in t or "TOUGH" in t:
+        return "HARD"
+    return "MEDIUM"
+
+
+def _when(v, now: datetime) -> datetime:
+    """The test's submit time (ISO, UTC) or now; never in the future."""
+    try:
+        t = datetime.fromisoformat(str(v).strip()[:19]).replace(tzinfo=timezone.utc)
+        return min(t, now)
+    except (TypeError, ValueError):
+        return now
+
+
+def _week(now_ist: datetime) -> tuple[datetime, datetime]:
+    start = (now_ist - timedelta(days=now_ist.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start, start + timedelta(days=7)
+
+
+def _weights(raw) -> tuple[int, int, int]:
+    try:
+        w = tuple(max(0, min(10, int(x))) for x in str(raw).split(","))
+        return w if len(w) == 3 else DEFAULT_WEIGHTS
+    except (TypeError, ValueError):
+        return DEFAULT_WEIGHTS
+
+
+@bp.post("/practice")
+@limiter.limit("30 per minute")
+def save_practice():
+    who, err = _caller_user()
+    if err:
+        return err
+    d, uid = who
+    body = request.get_json(force=True, silent=True) or {}
+    practice_id = _text(body.get("practiceId"), 64)
+    if not practice_id:
+        return jsonify({"error": "bad_request", "message": "practiceId is required"}), 400
+    total = _int(body.get("total"), 0, MAX_QUESTIONS)
+    attempted = min(_int(body.get("attempted"), 0, MAX_QUESTIONS), total or MAX_QUESTIONS)
+    correct = min(_int(body.get("correct"), 0, MAX_QUESTIONS), attempted)
+    now = datetime.now(timezone.utc)
+    res = d.neet_practice.update_one({"_id": f"{uid}:{practice_id}"}, {"$setOnInsert": {
+        "userId": uid, "practiceId": practice_id, "level": _level(body.get("level")),
+        "correct": correct, "attempted": attempted, "total": total,
+        "at": _when(body.get("submittedAt"), now), "receivedAt": now,
+    }}, upsert=True)
+    return jsonify({"ok": True, "counted": res.upserted_id is not None})
+
+
+@bp.get("/board")
+@limiter.limit("20 per minute")
+def questions_board():
+    who, err = _caller_user()
+    if err:
+        return err
+    d, uid = who
+    tab = str(request.args.get("tab") or "overall").lower()
+    if tab not in ("overall", "easy", "medium", "hard"):
+        tab = "overall"
+    weights = _weights(request.args.get("w", ""))
+    start_ist, end_ist = _week(datetime.now(IST))
+    start, end = start_ist.astimezone(timezone.utc), end_ist.astimezone(timezone.utc)
+
+    sums = {}
+    for r in d.neet_practice.aggregate([
+        {"$match": {"at": {"$gte": start, "$lt": end}}},
+        {"$group": {"_id": {"u": "$userId", "l": "$level"}, "c": {"$sum": "$correct"}, "last": {"$max": "$at"}}},
+        {"$limit": BOARD_SCAN * 3},
+    ]):
+        u, lvl = r["_id"]["u"], r["_id"]["l"]
+        e = sums.setdefault(u, {"EASY": 0, "MEDIUM": 0, "HARD": 0, "last": r["last"]})
+        e[lvl if lvl in LEVELS else "MEDIUM"] += int(r["c"])
+        e["last"] = max(e["last"], r["last"])
+
+    def score(e: dict) -> int:
+        if tab == "overall":
+            return sum(e[l] * w for l, w in zip(LEVELS, weights))
+        return e[tab.upper()]
+
+    # Most points first; on a tie, whoever got there first.
+    ranked = sorted((u for u, e in sums.items() if score(e) > 0), key=lambda u: (-score(sums[u]), sums[u]["last"]))
+    names = {doc["_id"]: doc.get("name", "") for doc in d.neet_users.find({"_id": {"$in": ranked[:BOARD_SIZE] + [uid]}}, {"name": 1})}
+
+    def row(i, u):
+        e = sums[u]
+        return {"rank": i + 1, "name": _short_name(names.get(u, "")), "score": score(e),
+                "easy": e["EASY"], "medium": e["MEDIUM"], "hard": e["HARD"], "me": u == uid}
+
+    rows = [row(i, u) for i, u in enumerate(ranked[:BOARD_SIZE])]
+    me = None
+    if uid in sums and uid in ranked:
+        i = ranked.index(uid)
+        me = row(i, uid)
+        me["toPass"] = (score(sums[ranked[i - 1]]) - me["score"] + 1) if i > 0 else 0
+    return jsonify({"ok": True, "tab": tab, "weights": list(weights), "weekStart": start_ist.date().isoformat(),
+                    "endsAt": end.isoformat(), "players": len(ranked), "rows": rows, "me": me})
